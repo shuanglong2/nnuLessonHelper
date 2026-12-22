@@ -24,7 +24,9 @@ pub struct Student {
     pub department: String,
     pub grade: String,
     pub batch_name: String,
+    pub batch_code: String,
     pub batch_type: String,
+    pub campus: String,
     pub strategy: String,
     pub can_select: bool,
 }
@@ -193,7 +195,9 @@ impl School {
             department: text(data, "departmentName"),
             grade: text(data, "grade"),
             batch_name: batch.map(|item| text(item, "name")).unwrap_or_default(),
+            batch_code: batch.map(|item| scalar(item, "code")).unwrap_or_default(),
             batch_type: batch.map(|item| text(item, "typeCode")).unwrap_or_default(),
+            campus: scalar(data, "campus"),
             strategy: batch
                 .map(|item| text(item, "tacticName"))
                 .unwrap_or_default(),
@@ -226,17 +230,24 @@ impl School {
             } else {
                 "programCourse.do"
             };
+            let setting = serde_json::json!({
+                "data": {
+                    "studentCode": student.number,
+                    "campus": student.campus,
+                    "electiveBatchCode": student.batch_code,
+                    "teachingClassType": kind,
+                    "isMajor": "1",
+                },
+                "pageSize": "10",
+                "pageNumber": "1",
+                "order": "",
+                "orderBy": "courseNumber",
+            });
             let value = self
                 .http
                 .post(format!("{BASE}/sys/xsxkapp/elective/{endpoint}"))
                 .header("token", token)
-                .form(&[
-                    ("teachingClassType", kind),
-                    ("pageNumber", "1"),
-                    ("pageSize", "8"),
-                    ("orderBy", ""),
-                    ("querySetting", "[]"),
-                ])
+                .form(&[("querySetting", setting.to_string())])
                 .send()
                 .and_then(|response| response.json::<Value>())
                 .map_err(|err| format!("读取课程失败: {err}"))?;
@@ -292,6 +303,19 @@ fn now_ms() -> u128 {
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").trim().to_string()
+}
+
+fn scalar(value: &Value, key: &str) -> String {
+    if let Some(text) = value[key].as_str() {
+        return text.trim().to_string();
+    }
+    if let Some(number) = value[key].as_i64() {
+        return number.to_string();
+    }
+    if let Some(number) = value[key].as_u64() {
+        return number.to_string();
+    }
+    String::new()
 }
 
 fn first_text(value: &Value, keys: &[&str]) -> String {
