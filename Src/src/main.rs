@@ -1,51 +1,71 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui_kit::component::{
-    ActiveTheme, TitleBar,
-    button::{Button, ButtonVariants},
-    label::Label,
-};
-use gpui_kit::*;
+mod app;
+mod client;
+mod cred;
+mod des;
+mod ocr;
+mod paths;
 
-struct AppView;
+use std::env;
+use std::fs;
 
-impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child(Label::new("选课助手")))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(Label::new("NNU 选课助手"))
-                    .child(
-                        Button::new("ready")
-                            .primary()
-                            .label("开始")
-                            .on_click(|_, _, _| {}),
-                    ),
-            )
-    }
-}
+use crate::client::School;
+use crate::cred::load;
 
 fn main() {
-    application().with_assets(assets::Assets).run(|cx| {
-        init(cx);
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(640.)), cx)),
-            ..TitleBar::window_options()
+    let headless = env::args().any(|arg| arg == "--login");
+    if headless {
+        let code = match login_once() {
+            Ok(message) => {
+                let _ = fs::write(
+                    paths::project_root()
+                        .join("Publish")
+                        .join("login_result.txt"),
+                    &message,
+                );
+                println!("{message}");
+                0
+            }
+            Err(err) => {
+                let message = format!("登录失败: {err}");
+                let _ = fs::write(
+                    paths::project_root()
+                        .join("Publish")
+                        .join("login_result.txt"),
+                    &message,
+                );
+                eprintln!("{message}");
+                1
+            }
         };
+        std::process::exit(code);
+    }
+    app::run();
+}
 
-        open_window(options, cx, |_, cx| cx.new(|_| AppView)).detach_and_log_err(cx);
-    });
+fn login_once() -> Result<String, String> {
+    let publish = paths::project_root().join("Publish");
+    let _ = fs::create_dir_all(&publish);
+    if des::str_enc("demoPass1", "this", "password", "is")
+        != "633AC3CB117DE8952DD6E9257A04653B3EDF2A58AD80BA04"
+    {
+        return Err("密码加密结果和选课页不一致".to_string());
+    }
+    let cred = load(&paths::cred_path())?;
+    let school = School::new()?;
+    let session = school.login(&cred.username, &cred.password)?;
+    let student = session.student;
+    Ok(format!(
+        "登录成功 {} {} {} {} 课程 {}",
+        student.number,
+        student.name,
+        student.batch_name,
+        if student.can_select {
+            "可选"
+        } else {
+            "不可选"
+        },
+        session.courses.len()
+    ))
 }
