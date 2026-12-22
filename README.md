@@ -13,3 +13,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写.
 ## 编译
 
 本地不编译. 推送到 `main` 后由 GitHub Actions 在 `windows-latest` 上用 MSVC 编译 win x64 release, 产物下载到 `Publish`.
+
+## MCP
+
+验证码识别使用 [ddddocr](https://github.com/86maid/ddddocr). 项目 MCP 配置在 `.cursor/mcp.json`. 首次调用时会把对应平台的预编译二进制放到 `Res/ddddocr` (不纳入 git), 并在 `127.0.0.1:8000` 拉起服务.

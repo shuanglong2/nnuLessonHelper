@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ddddocr": {
+      "command": "python",
+      "args": ["${workspaceFolder}/.cursor/ddddocr_mcp.py"]
+    }
+  }
+}
