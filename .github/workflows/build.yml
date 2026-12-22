@@ -1,0 +1,105 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Src
+          cache-on-failure: true
+          prefix-key: v1-win-x64-release
+
+      - name: toolchain
+        shell: pwsh
+        run: |
+          rustc -vV
+          cargo -vV
+          cmake --version
+          if (-not (rustc -vV | Select-String 'host: x86_64-pc-windows-msvc')) {
+            throw 'expected MSVC host toolchain'
+          }
+
+      - name: format
+        working-directory: Src
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        working-directory: Src
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_INCREMENTAL: "0"
+        run: cargo clippy --release --locked --target x86_64-pc-windows-msvc --all-targets -- --no-deps
+
+      - name: release
+        working-directory: Src
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\nnu-lesson-helper.exe dist\nnu-lesson-helper.exe
+          Get-Item dist\nnu-lesson-helper.exe | Format-List Name, Length, LastWriteTime
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nnu-lesson-helper-win-x64
+          path: dist/nnu-lesson-helper.exe
+          if-no-files-found: error
+
+  release-cache:
+    needs: build
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: drop stale actions caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'PY'
+          import json, subprocess
+          from collections import defaultdict
+          raw = subprocess.check_output(
+              ["gh", "cache", "list", "--limit", "200", "--json", "id,key,createdAt"],
+              text=True,
+          )
+          caches = json.loads(raw or "[]")
+
+          def family(key):
+              if "win-x64-release" in key:
+                  return "cargo"
+              return key
+
+          groups = defaultdict(list)
+          for item in caches:
+              groups[family(item["key"])].append(item)
+          for items in groups.values():
+              items.sort(key=lambda item: item.get("createdAt") or "", reverse=True)
+              keep = items[0]
+              print(f"keep {keep['id']} {keep['key']}")
+              for stale in items[1:]:
+                  print(f"delete {stale['id']} {stale['key']}")
+                  subprocess.run(["gh", "cache", "delete", str(stale["id"])], check=False)
+          PY

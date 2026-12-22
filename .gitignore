@@ -1,0 +1,10 @@
+*
+!/.gitignore
+!/.github/
+!/.github/**
+!/README.md
+!/Src/
+!/Src/**
+!/Docs/
+!/Docs/**
+/Src/target/
