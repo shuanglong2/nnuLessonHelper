@@ -394,10 +394,7 @@ impl School {
             .and_then(|response| response.json::<Value>())
             .map_err(|err| format!("读取课程失败: {err}"))?;
         if value["code"].as_str() != Some("1") {
-            return Err(value["msg"]
-                .as_str()
-                .unwrap_or("读取课程失败")
-                .to_string());
+            return Err(value["msg"].as_str().unwrap_or("读取课程失败").to_string());
         }
         let rows = value["dataList"]
             .as_array()
@@ -416,22 +413,10 @@ impl School {
         })
     }
 
-    pub fn volunteers(
-        &self,
-        student: &Student,
-        token: &str,
-    ) -> Result<Vec<VolunteerItem>, String> {
+    pub fn volunteers(&self, student: &Student, token: &str) -> Result<Vec<VolunteerItem>, String> {
         let mut items = Vec::new();
-        items.extend(self.volunteer_list(
-            "volunteerResult.do",
-            student,
-            token,
-        )?);
-        items.extend(self.volunteer_list(
-            "publicCourseResult.do",
-            student,
-            token,
-        )?);
+        items.extend(self.volunteer_list("volunteerResult.do", student, token)?);
+        items.extend(self.volunteer_list("publicCourseResult.do", student, token)?);
         Ok(items)
     }
 
@@ -473,11 +458,7 @@ impl School {
             .collect())
     }
 
-    pub fn unsuccessful(
-        &self,
-        student: &Student,
-        token: &str,
-    ) -> Result<Vec<String>, String> {
+    pub fn unsuccessful(&self, student: &Student, token: &str) -> Result<Vec<String>, String> {
         let url = format!(
             "{BASE}/sys/xsxkapp/elective/unsuccessful.do?isRead=1&studentCode={}&electiveBatchCode={}&timestamp={}",
             student.number,

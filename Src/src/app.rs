@@ -64,14 +64,8 @@ enum Sidebar {
 
 #[derive(Clone)]
 enum ConfirmAction {
-    Add {
-        class_id: String,
-        title: String,
-    },
-    Delete {
-        class_id: String,
-        title: String,
-    },
+    Add { class_id: String, title: String },
+    Delete { class_id: String, title: String },
 }
 
 impl AppView {
@@ -256,12 +250,8 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok((courses, volunteers)) => {
-                        this.status = format!(
-                            "{}  共 {} 门",
-                            this.kind.label(),
-                            courses.total
-                        )
-                        .into();
+                        this.status =
+                            format!("{}  共 {} 门", this.kind.label(), courses.total).into();
                         this.course_page = courses;
                         this.volunteers = volunteers;
                         this.expanded = None;
@@ -284,9 +274,9 @@ impl AppView {
         };
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    school.unsuccessful(&session.student, &session.token)
-                })
+                .background_spawn(
+                    async move { school.unsuccessful(&session.student, &session.token) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
@@ -377,12 +367,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_color(rgb(BLUE))
-                            .text_xl()
-                            .child("登录选课系统"),
-                    )
+                    .child(div().text_color(rgb(BLUE)).text_xl().child("登录选课系统"))
                     .child(Input::new(&self.username))
                     .child(
                         Input::new(&self.password)
@@ -448,11 +433,7 @@ impl AppView {
                     .id(kind.code())
                     .px_2()
                     .py_1()
-                    .text_color(if enabled {
-                        rgb(WHITE)
-                    } else {
-                        rgb(0x9bb0e0)
-                    })
+                    .text_color(if enabled { rgb(WHITE) } else { rgb(0x9bb0e0) })
                     .when(active, |this| this.border_b_2().border_color(rgb(WHITE)))
                     .when(enabled, |this| {
                         this.cursor_pointer()
@@ -753,11 +734,11 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .child(div().text_color(rgb(TEXT)).child(course.number.clone()))
-                        .child(
-                            div()
-                                .text_color(rgb(BLUE_ACTIVE))
-                                .child(if selected { "已选" } else { "课程详情" }),
-                        ),
+                        .child(div().text_color(rgb(BLUE_ACTIVE)).child(if selected {
+                            "已选"
+                        } else {
+                            "课程详情"
+                        })),
                 )
                 .child(cell(&course.name, 260.))
                 .child(cell(&course.class_count, 100.))
@@ -785,14 +766,10 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .text_color(rgb(TEXT))
-                    .child(format!(
-                        "{}[{}]  {}",
-                        class.course_number, class.course_index, class.teacher
-                    )),
-            )
+            .child(div().text_color(rgb(TEXT)).child(format!(
+                "{}[{}]  {}",
+                class.course_number, class.course_index, class.teacher
+            )))
             .when(class.conflict, |this| {
                 this.child(
                     div()
@@ -801,14 +778,12 @@ impl AppView {
                 )
             })
             .child(div().text_color(rgb(TEXT)).child(class.place.clone()))
-            .child(
-                div().text_color(rgb(MUTED)).child(format!(
-                    "课容量: {}人    已报第一志愿: {}人    已选中: {}",
-                    empty_zero(&class.capacity),
-                    empty_zero(&class.first_volunteer),
-                    empty_zero(&class.selected_count)
-                )),
-            )
+            .child(div().text_color(rgb(MUTED)).child(format!(
+                "课容量: {}人    已报第一志愿: {}人    已选中: {}",
+                empty_zero(&class.capacity),
+                empty_zero(&class.first_volunteer),
+                empty_zero(&class.selected_count)
+            )))
             .child(
                 div()
                     .flex()
@@ -856,7 +831,11 @@ impl AppView {
     fn sidebar_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.volunteers.len();
         div()
-            .w(px(if self.sidebar == Sidebar::None { 56. } else { 320. }))
+            .w(px(if self.sidebar == Sidebar::None {
+                56.
+            } else {
+                320.
+            }))
             .bg(rgb(0x2f3540))
             .text_color(rgb(WHITE))
             .flex()
@@ -1051,11 +1030,7 @@ pub fn run() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(1320.), px(860.)),
-                cx,
-            )),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1320.), px(860.)), cx)),
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
@@ -1080,10 +1055,7 @@ fn head_row(cols: &[(&str, f32)]) -> impl IntoElement {
 }
 
 fn cell(text: &str, width: f32) -> impl IntoElement {
-    div()
-        .w(px(width))
-        .overflow_hidden()
-        .child(text.to_string())
+    div().w(px(width)).overflow_hidden().child(text.to_string())
 }
 
 fn conflict_label(value: &str) -> &'static str {
