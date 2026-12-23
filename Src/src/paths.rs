@@ -40,6 +40,10 @@ pub fn captcha_cache_path() -> PathBuf {
     project_root().join("Res").join("captcha_current.jpg")
 }
 
+pub fn store_path() -> PathBuf {
+    project_root().join("Res").join("helper.db")
+}
+
 fn looks_like_root(path: &Path) -> bool {
     path.join("Res").join("cred.env").is_file()
         || path.join("Src").join("Cargo.toml").is_file()

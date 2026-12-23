@@ -1,14 +1,42 @@
 # nnuLessonHelper
 
-NNU 选课助手. 使用 Rust 与 gpui-kit 编写.
+NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和手动操作, Daemon 负责后台任务.
 
 ## 目录
 
 - `Src`: 源代码
-- `Docs`: 文档
+- `Docs`: 文档, 含 [路线图](Docs/ROADMAP.md)
 - `Ref`: 参考项目 (不纳入 git)
 - `Res`: 资源文件 (不纳入 git)
 - `Publish`: 云编译产物 (不纳入 git)
+
+## 程序
+
+- `nnu-lesson-helper.exe`: 图形界面
+- `nnu-lesson-daemon.exe`: 后台进程
+
+手动选课在 GUI 里直接提交. 抢课和监视由 Daemon 按计划执行, 与手动操作分开.
+
+选课分两个阶段, 程序按当前轮次适配:
+
+- 预选: 提交志愿, 结束后统一抽签
+- 正选 / 补选: 提交后立即得到结果
+
+## 源码结构
+
+```
+Src/src/
+  auth/      连接, 登录, 鉴权, 验证码识别
+  api/       选课系统接口
+  phase/     预选与正选适配
+  store/     本地存储
+  kernel/    调度内核占位
+  rush/      抢课占位
+  watch/     监视占位
+  analyse/   分析占位
+  gui/       左树右页界面
+  bin/       GUI 与 Daemon 入口
+```
 
 ## 编译
 

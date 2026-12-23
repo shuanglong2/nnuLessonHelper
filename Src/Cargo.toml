@@ -5,6 +5,19 @@ edition = "2024"
 publish = false
 description = "NNU 选课助手"
 rust-version = "1.100"
+autobins = false
+
+[lib]
+name = "nnu_lesson_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nnu-lesson-helper"
+path = "src/bin/gui.rs"
+
+[[bin]]
+name = "nnu-lesson-daemon"
+path = "src/bin/daemon.rs"
 
 [profile.release]
 opt-level = 3

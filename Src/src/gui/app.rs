@@ -9,11 +9,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::client::{
-    Course, CourseKind, CoursePage, CourseQuery, School, Session, Student, VolunteerItem,
+use crate::analyse;
+use crate::api::{
+    Course, CourseKind, CoursePage, CourseQuery, School, Session, Student, TeachingClass,
+    VolunteerItem,
 };
-use crate::cred;
+use crate::auth::{self, cred};
+use crate::kernel;
 use crate::paths;
+use crate::phase::{self, SelectPhase};
+use crate::rush;
+use crate::store;
+use crate::watch;
 
 const BLUE: u32 = 0x2655c8;
 const BLUE_ACTIVE: u32 = 0x047adc;
@@ -24,6 +31,8 @@ const LINE: u32 = 0xe6eaf0;
 const WHITE: u32 = 0xffffff;
 const MUTED: u32 = 0x8a93a0;
 const DANGER: u32 = 0xcc0000;
+const TREE_BG: u32 = 0x243044;
+const TREE_ACTIVE: u32 = 0x1d4f9a;
 
 struct AppView {
     username: Entity<InputState>,
@@ -36,11 +45,17 @@ struct AppView {
     school: Option<School>,
     session: Option<Session>,
     page: Page,
+    nav: Nav,
+    open_manual: bool,
+    open_query: bool,
+    open_rush: bool,
+    open_watch: bool,
+    open_analyse: bool,
     kind: CourseKind,
     query: CourseQuery,
     course_page: CoursePage,
     expanded: Option<usize>,
-    volunteers: Vec<VolunteerItem>,
+    selected: Vec<VolunteerItem>,
     unsuccessful: Vec<String>,
     sidebar: Sidebar,
     confirm: Option<ConfirmAction>,
@@ -49,22 +64,84 @@ struct AppView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Login,
-    Elective,
+    Shell,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Home,
+    Manual(CourseKind),
+    Query(QueryPage),
+    Timetable,
+    Rush(TaskPage),
+    Watch(TaskPage),
+    Analyse(AnalysePage),
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryPage {
+    Name,
+    Teacher,
+    Time,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskPage {
+    Add,
+    Queue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnalysePage {
+    Timetable,
+    Preselect,
+    Plan,
+    Study,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sidebar {
     None,
     Info,
-    Timetable,
     Unsuccessful,
-    Volunteers,
+    Selected,
 }
 
 #[derive(Clone)]
 enum ConfirmAction {
     Add { class_id: String, title: String },
     Delete { class_id: String, title: String },
+}
+
+impl QueryPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称查询",
+            Self::Teacher => "老师查询",
+            Self::Time => "时间查询",
+        }
+    }
+}
+
+impl TaskPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Add => "添加",
+            Self::Queue => "列队",
+        }
+    }
+}
+
+impl AnalysePage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timetable => "课表分析",
+            Self::Preselect => "预选分析",
+            Self::Plan => "方案分析",
+            Self::Study => "学业分析",
+        }
+    }
 }
 
 impl AppView {
@@ -101,6 +178,12 @@ impl AppView {
             school: None,
             session: None,
             page: Page::Login,
+            nav: Nav::Home,
+            open_manual: false,
+            open_query: false,
+            open_rush: false,
+            open_watch: false,
+            open_analyse: false,
             kind: CourseKind::Recommend,
             query: CourseQuery {
                 kind: CourseKind::Recommend,
@@ -113,11 +196,18 @@ impl AppView {
                 courses: Vec::new(),
             },
             expanded: None,
-            volunteers: Vec::new(),
+            selected: Vec::new(),
             unsuccessful: Vec::new(),
             sidebar: Sidebar::None,
             confirm: None,
         }
+    }
+
+    fn phase(&self) -> SelectPhase {
+        self.session
+            .as_ref()
+            .map(|session| SelectPhase::of(&session.student))
+            .unwrap_or(SelectPhase::Preselect)
     }
 
     fn login(&mut self, cx: &mut Context<Self>) {
@@ -137,38 +227,27 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let school = School::new()?;
-                    let session = school.login(username.trim(), &password)?;
-                    let query = CourseQuery {
-                        kind: CourseKind::Recommend,
-                        conflict: "2".to_string(),
-                        ..CourseQuery::default()
-                    };
-                    let courses = school.courses(&session.student, &session.token, &query)?;
-                    let volunteers = school
-                        .volunteers(&session.student, &session.token)
+                    let school = auth::connect()?;
+                    let session = auth::login(&school, username.trim(), &password)?;
+                    let selected = phase::selected(&school, &session.student, &session.token)
                         .unwrap_or_default();
-                    Ok::<_, String>((school, session, courses, volunteers))
+                    Ok::<_, String>((school, session, selected))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((school, session, courses, volunteers)) => {
-                        this.status = format!("已登录 {}", session.student.batch_name).into();
+                    Ok((school, session, selected)) => {
+                        let phase = SelectPhase::of(&session.student);
+                        this.status =
+                            format!("已登录 {}  {}", session.student.batch_name, phase.label())
+                                .into();
                         this.school = Some(school);
                         this.session = Some(session);
-                        this.kind = CourseKind::Recommend;
-                        this.query = CourseQuery {
-                            kind: CourseKind::Recommend,
-                            conflict: "2".to_string(),
-                            ..CourseQuery::default()
-                        };
-                        this.course_page = courses;
-                        this.volunteers = volunteers;
-                        this.expanded = None;
+                        this.selected = selected;
+                        this.nav = Nav::Home;
+                        this.page = Page::Shell;
                         this.sidebar = Sidebar::None;
-                        this.page = Page::Elective;
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -189,7 +268,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let school = School::new()?;
+                    let school = auth::connect()?;
                     school.captcha()
                 })
                 .await;
@@ -219,6 +298,19 @@ impl AppView {
         .detach();
     }
 
+    fn open_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        self.nav = nav;
+        self.confirm = None;
+        if let Nav::Manual(kind) = nav {
+            self.kind = kind;
+            self.query.kind = kind;
+            self.query.page = 0;
+            self.reload_courses(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn reload_courses(&mut self, cx: &mut Context<Self>) {
         let Some(school) = self.school.clone() else {
             return;
@@ -239,20 +331,19 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     let courses = school.courses(&session.student, &session.token, &query)?;
-                    let volunteers = school
-                        .volunteers(&session.student, &session.token)
+                    let selected = phase::selected(&school, &session.student, &session.token)
                         .unwrap_or_default();
-                    Ok::<_, String>((courses, volunteers))
+                    Ok::<_, String>((courses, selected))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((courses, volunteers)) => {
+                    Ok((courses, selected)) => {
                         this.status =
                             format!("{}  共 {} 门", this.kind.label(), courses.total).into();
                         this.course_page = courses;
-                        this.volunteers = volunteers;
+                        this.selected = selected;
                         this.expanded = None;
                     }
                     Err(err) => this.status = err.into(),
@@ -307,7 +398,8 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     match action {
-                        ConfirmAction::Add { class_id, .. } => school.add_volunteer(
+                        ConfirmAction::Add { class_id, .. } => phase::choose(
+                            &school,
                             &session.student,
                             &session.token,
                             kind,
@@ -315,7 +407,7 @@ impl AppView {
                             "1",
                         ),
                         ConfirmAction::Delete { class_id, .. } => {
-                            school.delete_volunteer(&session.student, &session.token, &class_id)
+                            phase::drop_course(&school, &session.student, &session.token, &class_id)
                         }
                     }
                 })
@@ -341,8 +433,9 @@ impl AppView {
         self.school = None;
         self.session = None;
         self.course_page.courses.clear();
-        self.volunteers.clear();
+        self.selected.clear();
         self.page = Page::Login;
+        self.nav = Nav::Home;
         self.status = "已退出".into();
         cx.notify();
     }
@@ -403,14 +496,382 @@ impl AppView {
             )
     }
 
-    fn elective_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn shell(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(self.nav_tree(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.top_bar(cx))
+                    .child(self.main_page(cx)),
+            )
+            .when_some(self.confirm.clone(), |this, action| {
+                this.child(self.confirm_bar(action, cx))
+            })
+    }
+
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let student = self.session.as_ref().map(|session| session.student.clone());
+        let title = student
+            .as_ref()
+            .map(|item| format!("{}  {}", item.name, item.batch_name))
+            .unwrap_or_else(|| "选课助手".to_string());
+        div()
+            .h(px(48.))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(BLUE))
+            .text_color(rgb(WHITE))
+            .child(div().flex_1().child(title))
+            .child(div().child(self.phase().label()))
+            .child(
+                div()
+                    .id("logout")
+                    .cursor_pointer()
+                    .child("退出")
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            )
+    }
+
+    fn nav_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tree = div()
+            .id("nav-tree")
+            .w(px(196.))
+            .h_full()
+            .bg(rgb(TREE_BG))
+            .text_color(rgb(WHITE))
+            .flex()
+            .flex_col()
+            .py_2()
+            .overflow_y_scroll();
+        tree = tree.child(self.nav_item(
+            "home",
+            "主页",
+            0,
+            self.nav == Nav::Home,
+            true,
+            cx,
+            |this, cx| {
+                this.open_nav(Nav::Home, cx);
+            },
+        ));
+        tree = tree.child(self.nav_item(
+            "manual",
+            "手动",
+            0,
+            matches!(self.nav, Nav::Manual(_)),
+            true,
+            cx,
+            |this, cx| {
+                this.open_manual = true;
+                this.open_nav(Nav::Manual(CourseKind::Recommend), cx);
+            },
+        ));
+        if self.open_manual {
+            for kind in CourseKind::ALL {
+                if kind == CourseKind::School {
+                    continue;
+                }
+                let enabled = kind.enabled();
+                tree = tree.child(self.nav_item(
+                    kind.code(),
+                    kind.short_label(),
+                    1,
+                    self.nav == Nav::Manual(kind),
+                    enabled,
+                    cx,
+                    move |this, cx| {
+                        if kind.enabled() {
+                            this.open_nav(Nav::Manual(kind), cx);
+                        }
+                    },
+                ));
+            }
+        }
+        tree = tree.child(self.nav_item(
+            "query",
+            "查询",
+            0,
+            matches!(self.nav, Nav::Query(_)),
+            true,
+            cx,
+            |this, cx| {
+                this.open_query = true;
+                this.open_nav(Nav::Query(QueryPage::Name), cx);
+            },
+        ));
+        if self.open_query {
+            for page in [QueryPage::Name, QueryPage::Teacher, QueryPage::Time] {
+                tree = tree.child(self.nav_item(
+                    page.label(),
+                    page.label(),
+                    1,
+                    self.nav == Nav::Query(page),
+                    true,
+                    cx,
+                    move |this, cx| this.open_nav(Nav::Query(page), cx),
+                ));
+            }
+        }
+        tree = tree.child(self.nav_item(
+            "timetable",
+            "课表",
+            0,
+            self.nav == Nav::Timetable,
+            true,
+            cx,
+            |this, cx| this.open_nav(Nav::Timetable, cx),
+        ));
+        tree = tree.child(self.nav_item(
+            "rush",
+            "抢课",
+            0,
+            matches!(self.nav, Nav::Rush(_)),
+            true,
+            cx,
+            |this, cx| {
+                this.open_rush = true;
+                this.open_nav(Nav::Rush(TaskPage::Add), cx);
+            },
+        ));
+        if self.open_rush {
+            for page in [TaskPage::Add, TaskPage::Queue] {
+                tree = tree.child(self.nav_item(
+                    &format!("rush-{}", page.label()),
+                    page.label(),
+                    1,
+                    self.nav == Nav::Rush(page),
+                    true,
+                    cx,
+                    move |this, cx| this.open_nav(Nav::Rush(page), cx),
+                ));
+            }
+        }
+        tree = tree.child(self.nav_item(
+            "watch",
+            "监视",
+            0,
+            matches!(self.nav, Nav::Watch(_)),
+            true,
+            cx,
+            |this, cx| {
+                this.open_watch = true;
+                this.open_nav(Nav::Watch(TaskPage::Add), cx);
+            },
+        ));
+        if self.open_watch {
+            for page in [TaskPage::Add, TaskPage::Queue] {
+                tree = tree.child(self.nav_item(
+                    &format!("watch-{}", page.label()),
+                    page.label(),
+                    1,
+                    self.nav == Nav::Watch(page),
+                    true,
+                    cx,
+                    move |this, cx| this.open_nav(Nav::Watch(page), cx),
+                ));
+            }
+        }
+        tree = tree.child(self.nav_item(
+            "analyse",
+            "分析",
+            0,
+            matches!(self.nav, Nav::Analyse(_)),
+            true,
+            cx,
+            |this, cx| {
+                this.open_analyse = true;
+                this.open_nav(Nav::Analyse(AnalysePage::Timetable), cx);
+            },
+        ));
+        if self.open_analyse {
+            for page in [
+                AnalysePage::Timetable,
+                AnalysePage::Preselect,
+                AnalysePage::Plan,
+                AnalysePage::Study,
+            ] {
+                tree = tree.child(self.nav_item(
+                    page.label(),
+                    page.label(),
+                    1,
+                    self.nav == Nav::Analyse(page),
+                    true,
+                    cx,
+                    move |this, cx| this.open_nav(Nav::Analyse(page), cx),
+                ));
+            }
+        }
+        tree.child(self.nav_item(
+            "settings",
+            "高级",
+            0,
+            self.nav == Nav::Settings,
+            true,
+            cx,
+            |this, cx| this.open_nav(Nav::Settings, cx),
+        ))
+    }
+
+    fn nav_item(
+        &self,
+        id: &str,
+        label: &str,
+        depth: u8,
+        active: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(id.to_string()))
+            .pl(px(12. + f32::from(depth) * 16.))
+            .pr_2()
+            .py_1()
+            .text_color(if enabled { rgb(WHITE) } else { rgb(0x8ea0c4) })
+            .when(active, |this| this.bg(rgb(TREE_ACTIVE)))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
+            })
+            .child(label.to_string())
+    }
+
+    fn main_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.nav {
+            Nav::Home => self.home_page().into_any_element(),
+            Nav::Manual(_) => self.manual_page(cx).into_any_element(),
+            Nav::Query(page) => self
+                .placeholder_page("查询", page.label(), analyse::note())
+                .into_any_element(),
+            Nav::Timetable => self
+                .placeholder_page("课表", "课表", analyse::note())
+                .into_any_element(),
+            Nav::Rush(page) => self
+                .placeholder_page("抢课", page.label(), rush::note())
+                .into_any_element(),
+            Nav::Watch(page) => self
+                .placeholder_page("监视", page.label(), watch::note())
+                .into_any_element(),
+            Nav::Analyse(page) => self
+                .placeholder_page("分析", page.label(), analyse::note())
+                .into_any_element(),
+            Nav::Settings => self.settings_page().into_any_element(),
+        }
+    }
+
+    fn home_page(&self) -> impl IntoElement {
+        let mut body = div()
+            .id("home-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p_6()
+            .gap_3()
+            .bg(rgb(PAGE_BG))
+            .overflow_y_scroll()
+            .child(div().text_xl().text_color(rgb(BLUE)).child("情况概览"));
+        if let Some(session) = &self.session {
+            let student = &session.student;
+            let phase = SelectPhase::of(student);
+            body = body
+                .child(format!("{}  {}", student.name, student.number))
+                .child(student.college.clone())
+                .child(student.department.clone())
+                .child(student.batch_name.clone())
+                .child(format!("当前阶段: {}", phase.label()))
+                .child(phase.hint())
+                .child(if student.can_select {
+                    "当前可选"
+                } else {
+                    "当前不可选"
+                })
+                .child(format!(
+                    "{}: {}",
+                    phase.selected_label(),
+                    self.selected.len()
+                ))
+                .child(format!("Kernel: {}", kernel::note()))
+                .child(format!("Rush: {}", rush::note()))
+                .child(format!("Watch: {}", watch::note()))
+                .child(format!("Store: {}", store::note()));
+        }
+        body.child(div().text_color(rgb(MUTED)).child(self.status.clone()))
+    }
+
+    fn settings_page(&self) -> impl IntoElement {
+        div()
+            .id("settings-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .p_6()
+            .gap_3()
+            .bg(rgb(PAGE_BG))
+            .child(div().text_xl().text_color(rgb(BLUE)).child("高级"))
+            .child("GUI 负责管理和手动操作, Daemon 负责后台任务")
+            .child(format!("凭据: {}", paths::cred_path().display()))
+            .child(format!("数据库: {}", store::db_path().display()))
+            .child(store::note())
+            .child(kernel::note())
+            .child("Daemon 启停下一阶段再接")
+    }
+
+    fn placeholder_page(
+        &self,
+        group: &'static str,
+        title: &'static str,
+        note: &'static str,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("placeholder-{group}-{title}")))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .p_6()
+            .gap_3()
+            .bg(rgb(PAGE_BG))
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(rgb(BLUE))
+                    .child(format!("{group}  {title}")),
+            )
+            .child(note)
+            .child("这一页先留着占位, 日后再做")
+    }
+
+    fn manual_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .bg(rgb(PAGE_BG))
-            .child(self.header(cx))
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(WHITE))
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "{}  {}  {}",
+                        self.kind.label(),
+                        self.phase().label(),
+                        self.phase().hint()
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -419,53 +880,6 @@ impl AppView {
                     .overflow_hidden()
                     .child(self.main_panel(cx))
                     .child(self.sidebar_panel(cx)),
-            )
-            .when_some(self.confirm.clone(), |this, action| {
-                this.child(self.confirm_bar(action, cx))
-            })
-    }
-
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tabs = div().flex().items_center().gap_1().flex_1();
-        for kind in CourseKind::ALL {
-            let active = self.kind == kind;
-            let enabled = kind.enabled();
-            tabs = tabs.child(
-                div()
-                    .id(kind.code())
-                    .px_2()
-                    .py_1()
-                    .text_color(if enabled { rgb(WHITE) } else { rgb(0x9bb0e0) })
-                    .when(active, |this| this.border_b_2().border_color(rgb(WHITE)))
-                    .when(enabled, |this| {
-                        this.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.kind != kind {
-                                    this.kind = kind;
-                                    this.query.page = 0;
-                                    this.reload_courses(cx);
-                                }
-                            }))
-                    })
-                    .child(kind.label()),
-            );
-        }
-        div()
-            .h(px(60.))
-            .px_4()
-            .flex()
-            .items_center()
-            .gap_3()
-            .bg(rgb(BLUE))
-            .text_color(rgb(WHITE))
-            .child(div().text_lg().child("选课"))
-            .child(tabs)
-            .child(
-                div()
-                    .id("logout")
-                    .cursor_pointer()
-                    .child("退出")
-                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
             )
     }
 
@@ -754,14 +1168,11 @@ impl AppView {
         }
     }
 
-    fn class_card(
-        &self,
-        class: &crate::client::TeachingClass,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn class_card(&self, class: &TeachingClass, cx: &mut Context<Self>) -> impl IntoElement {
         let class_id = class.id.clone();
         let title = format!("{} {}", class.course_name, class.teacher);
         let chosen = class.chosen;
+        let phase = self.phase();
         div()
             .mx_4()
             .mb_2()
@@ -797,7 +1208,7 @@ impl AppView {
                         this.child(
                             Button::new(SharedString::from(format!("add-{}", class.id)))
                                 .primary()
-                                .label("选为第一志愿")
+                                .label(phase.choose_label())
                                 .disabled(self.busy || !class.can_operate)
                                 .on_click(cx.listener({
                                     let class_id = class_id.clone();
@@ -815,7 +1226,7 @@ impl AppView {
                     .when(chosen, |this| {
                         this.child(
                             Button::new(SharedString::from(format!("del-{}", class.id)))
-                                .label("退选")
+                                .label(phase.drop_label())
                                 .disabled(self.busy)
                                 .on_click(cx.listener({
                                     let class_id = class_id.clone();
@@ -834,7 +1245,8 @@ impl AppView {
     }
 
     fn sidebar_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.volunteers.len();
+        let count = self.selected.len();
+        let selected_label = self.phase().selected_label();
         div()
             .w(px(if self.sidebar == Sidebar::None {
                 72.
@@ -853,11 +1265,10 @@ impl AppView {
                     .gap_3()
                     .py_3()
                     .child(self.side_icon("info", "信息", Sidebar::Info, cx))
-                    .child(self.side_icon("table", "课表", Sidebar::Timetable, cx))
                     .child(self.side_icon("fail", "落选", Sidebar::Unsuccessful, cx))
                     .child(
                         div()
-                            .id("volunteers")
+                            .id("selected")
                             .mt_4()
                             .w(px(44.))
                             .py_2()
@@ -868,12 +1279,12 @@ impl AppView {
                             .items_center()
                             .cursor_pointer()
                             .child(count.to_string())
-                            .child("已选志愿")
+                            .child(selected_label)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar = if this.sidebar == Sidebar::Volunteers {
+                                this.sidebar = if this.sidebar == Sidebar::Selected {
                                     Sidebar::None
                                 } else {
-                                    Sidebar::Volunteers
+                                    Sidebar::Selected
                                 };
                                 cx.notify();
                             })),
@@ -937,6 +1348,7 @@ impl AppView {
                         .child(student.batch_name.clone())
                         .child(student.strategy.clone())
                         .child(student.campus_name.clone())
+                        .child(SelectPhase::of(student).label())
                         .child(if student.can_select {
                             "当前可选"
                         } else {
@@ -944,12 +1356,12 @@ impl AppView {
                         });
                 }
             }
-            Sidebar::Timetable | Sidebar::Volunteers => {
-                body = body.child(div().text_lg().child("已选志愿"));
-                if self.volunteers.is_empty() {
-                    body = body.child("暂无已选志愿");
+            Sidebar::Selected => {
+                body = body.child(div().text_lg().child(self.phase().selected_label()));
+                if self.selected.is_empty() {
+                    body = body.child(format!("暂无{}", self.phase().selected_label()));
                 } else {
-                    for item in &self.volunteers {
+                    for item in &self.selected {
                         body = body.child(
                             div()
                                 .p_2()
@@ -978,9 +1390,14 @@ impl AppView {
     }
 
     fn confirm_bar(&self, action: ConfirmAction, cx: &mut Context<Self>) -> impl IntoElement {
+        let phase = self.phase();
         let text = match &action {
-            ConfirmAction::Add { title, .. } => format!("确认将 {title} 选为第一志愿?"),
-            ConfirmAction::Delete { title, .. } => format!("确认退选 {title}?"),
+            ConfirmAction::Add { title, .. } => {
+                format!("确认{} {title}?", phase.choose_label())
+            }
+            ConfirmAction::Delete { title, .. } => {
+                format!("确认{} {title}?", phase.drop_label())
+            }
         };
         div()
             .absolute()
@@ -1017,7 +1434,7 @@ impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
             Page::Login => self.login_page(cx).into_any_element(),
-            Page::Elective => self.elective_page(cx).into_any_element(),
+            Page::Shell => self.shell(cx).into_any_element(),
         };
         div()
             .relative()

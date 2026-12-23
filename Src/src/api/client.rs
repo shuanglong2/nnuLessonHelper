@@ -4,8 +4,8 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
 
-use crate::des;
-use crate::ocr;
+use crate::auth::{des, ocr};
+use crate::phase::SelectPhase;
 
 const BASE: &str = "https://xsxk.nnu.edu.cn/xsxkapp";
 const PAGE_SIZE: u32 = 10;
@@ -85,6 +85,19 @@ impl CourseKind {
             CourseKind::Sport => "体育课程",
             CourseKind::Minor => "辅修课程",
             CourseKind::School => "全校课程查询",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CourseKind::Recommend => "推荐",
+            CourseKind::Program => "年级",
+            CourseKind::UnProgram => "专业",
+            CourseKind::Public => "博雅",
+            CourseKind::Retake => "重修",
+            CourseKind::Sport => "体育",
+            CourseKind::Minor => "辅修",
+            CourseKind::School => "全校",
         }
     }
 
@@ -337,11 +350,7 @@ impl School {
     }
 
     fn enter_elective(&self, student: &Student, token: &str) -> Result<(), String> {
-        let page = if student.batch_type == "02" {
-            "grablessons.do"
-        } else {
-            "curriculavariable.do"
-        };
+        let page = SelectPhase::of(student).entry_page();
         let url = format!("{BASE}/sys/xsxkapp/*default/{page}?token={token}");
         self.http
             .get(url)
@@ -421,6 +430,19 @@ impl School {
         Ok(items)
     }
 
+    pub fn course_results(
+        &self,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<VolunteerItem>, String> {
+        let items = self.volunteer_list("courseResult.do", student, token)?;
+        if items.is_empty() {
+            self.volunteers(student, token)
+        } else {
+            Ok(items)
+        }
+    }
+
     fn volunteer_list(
         &self,
         endpoint: &str,
@@ -493,6 +515,7 @@ impl School {
         kind: CourseKind,
         teaching_class_id: &str,
         volunteer: &str,
+        ok: &str,
     ) -> Result<String, String> {
         let add = serde_json::json!({
             "data": {
@@ -514,7 +537,7 @@ impl School {
             .send()
             .and_then(|response| response.json::<Value>())
             .map_err(|err| format!("提交志愿失败: {err}"))?;
-        self.finish_operate(student, token, &value, "提交志愿成功")
+        self.finish_operate(student, token, &value, ok)
     }
 
     pub fn delete_volunteer(
@@ -522,6 +545,7 @@ impl School {
         student: &Student,
         token: &str,
         teaching_class_id: &str,
+        ok: &str,
     ) -> Result<String, String> {
         let delete = serde_json::json!({
             "data": {
@@ -544,7 +568,7 @@ impl School {
             .send()
             .and_then(|response| response.json())
             .map_err(|err| format!("退选失败: {err}"))?;
-        self.finish_operate(student, token, &value, "退选成功")
+        self.finish_operate(student, token, &value, ok)
     }
 
     fn finish_operate(

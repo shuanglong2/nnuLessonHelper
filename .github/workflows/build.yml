@@ -60,12 +60,13 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item Src\target\x86_64-pc-windows-msvc\release\nnu-lesson-helper.exe dist\nnu-lesson-helper.exe
-          Get-Item dist\nnu-lesson-helper.exe | Format-List Name, Length, LastWriteTime
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\nnu-lesson-daemon.exe dist\nnu-lesson-daemon.exe
+          Get-ChildItem dist | Format-List Name, Length, LastWriteTime
 
       - uses: actions/upload-artifact@v4
         with:
           name: nnu-lesson-helper-win-x64
-          path: dist/nnu-lesson-helper.exe
+          path: dist
           if-no-files-found: error
 
   release-cache:
