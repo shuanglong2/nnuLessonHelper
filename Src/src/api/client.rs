@@ -423,6 +423,34 @@ impl School {
         })
     }
 
+    pub fn all_courses(
+        &self,
+        student: &Student,
+        token: &str,
+        query: &CourseQuery,
+    ) -> Result<CoursePage, String> {
+        let mut query = query.clone();
+        query.page = 0;
+        let mut page = self.courses(student, token, &query)?;
+        loop {
+            if page.courses.len() as u32 >= page.total {
+                break;
+            }
+            query.page += 1;
+            let next = self.courses(student, token, &query)?;
+            if next.courses.is_empty() {
+                break;
+            }
+            let added = next.courses.len();
+            page.courses.extend(next.courses);
+            page.page = query.page;
+            if added < PAGE_SIZE as usize {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
     pub fn volunteers(&self, student: &Student, token: &str) -> Result<Vec<VolunteerItem>, String> {
         let mut items = Vec::new();
         items.extend(self.volunteer_list("volunteerResult.do", student, token)?);

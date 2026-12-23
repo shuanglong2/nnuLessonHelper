@@ -4,7 +4,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
-use gpui_kit::component::pagination::Pagination;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
 };
@@ -386,7 +385,7 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let courses = school.courses(&session.student, &session.token, &query)?;
+                    let courses = school.all_courses(&session.student, &session.token, &query)?;
                     let selected = phase::selected(&school, &session.student, &session.token)
                         .unwrap_or_default();
                     Ok::<_, String>((courses, selected, started.elapsed().as_millis()))
@@ -396,16 +395,31 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok((courses, selected, latency)) => {
+                        let keep = this.expanded.and_then(|index| {
+                            this.course_page
+                                .courses
+                                .get(index)
+                                .map(|course| course.number.clone())
+                        });
                         this.status =
                             format!("{}  共 {} 门", this.kind.label(), courses.total).into();
                         this.course_page = courses;
                         this.selected = selected;
                         this.latency_ms = Some(latency);
-                        this.expanded = if this.course_page.courses.is_empty() {
-                            None
-                        } else {
-                            Some(0)
-                        };
+                        this.expanded = keep
+                            .and_then(|number| {
+                                this.course_page
+                                    .courses
+                                    .iter()
+                                    .position(|course| course.number == number)
+                            })
+                            .or_else(|| {
+                                if this.course_page.courses.is_empty() {
+                                    None
+                                } else {
+                                    Some(0)
+                                }
+                            });
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -1070,9 +1084,6 @@ impl AppView {
     }
 
     fn course_board(&self, cx: &mut Context<Self>, operable: bool) -> impl IntoElement {
-        let total_pages = self.course_page.total.div_ceil(10).max(1) as usize;
-        let current = (self.course_page.page + 1) as usize;
-        let entity = cx.entity();
         div()
             .flex()
             .flex_col()
@@ -1088,7 +1099,8 @@ impl AppView {
                     .child(
                         div()
                             .id("course-scroll")
-                            .w(px(420.))
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
                             .flex()
                             .flex_col()
@@ -1106,6 +1118,7 @@ impl AppView {
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .h_full()
                             .px_4()
@@ -1118,21 +1131,7 @@ impl AppView {
                 div()
                     .px_5()
                     .py_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_color(rgb(HINT)).child(self.status.clone()))
-                    .child(
-                        Pagination::new("course-pages")
-                            .current_page(current)
-                            .total_pages(total_pages)
-                            .on_click(move |page, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.query.page = page.saturating_sub(1) as u32;
-                                    this.reload_courses(cx);
-                                });
-                            }),
-                    ),
+                    .child(div().text_color(rgb(HINT)).child(self.status.clone())),
             )
     }
 
@@ -1248,17 +1247,17 @@ impl AppView {
                 cx.notify();
             }))
             .child(
-                GroupBox::new().fill().title(course.name.clone()).child(
+                GroupBox::new().fill().title(course.number.clone()).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
+                        .child(div().text_color(rgb(TEXT)).child(course.name.clone()))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(Tag::secondary().child(course.number.clone()))
                                 .when(!course.category.is_empty(), |this| {
                                     this.child(Tag::info().outline().child(course.category.clone()))
                                 })
@@ -1267,14 +1266,27 @@ impl AppView {
                                         Tag::warning().outline().child(course.nature.clone()),
                                     )
                                 })
+                                .when(!course.department.is_empty(), |this| {
+                                    this.child(Tag::secondary().child(course.department.clone()))
+                                })
+                                .when(!course.credit.is_empty(), |this| {
+                                    this.child(
+                                        Tag::secondary()
+                                            .outline()
+                                            .child(format!("学分 {}", course.credit)),
+                                    )
+                                })
+                                .when(!course.class_count.is_empty(), |this| {
+                                    this.child(
+                                        Tag::secondary()
+                                            .outline()
+                                            .child(format!("班级 {}", course.class_count)),
+                                    )
+                                })
                                 .when(course.selected, |this| {
                                     this.child(Tag::success().child("已选"))
                                 }),
-                        )
-                        .child(div().text_color(rgb(TEXT)).child(format!(
-                            "{}    班级 {}    学分 {}",
-                            course.department, course.class_count, course.credit
-                        ))),
+                        ),
                 ),
             )
     }
@@ -1393,11 +1405,7 @@ impl AppView {
                             .child(format!("教学班编号 {}", class.id)),
                     )
                     .when(class.conflict, |this| {
-                        this.child(
-                            div()
-                                .text_color(rgb(RED))
-                                .child(format!("冲突  {}", class.conflict_desc)),
-                        )
+                        this.child(conflict_list(&class.conflict_desc))
                     })
                     .child(
                         div()
@@ -1533,6 +1541,64 @@ fn metric_card(label: &'static str, value: &str, color: u32) -> impl IntoElement
                     .child(value.to_string()),
             ),
     )
+}
+
+fn conflict_list(desc: &str) -> impl IntoElement {
+    let items = conflict_items(desc);
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(RED)).child("冲突"));
+    for item in items {
+        list = list.child(
+            div()
+                .pl_3()
+                .text_color(rgb(TEXT))
+                .child(format!("•  {item}")),
+        );
+    }
+    list
+}
+
+fn conflict_items(desc: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut rest = desc;
+    while let Some(start) = rest.find('[') {
+        rest = &rest[start..];
+        let Some((name, after_name)) = take_bracket(rest) else {
+            break;
+        };
+        let Some((index, after_index)) = take_bracket(after_name) else {
+            rest = after_name;
+            continue;
+        };
+        let after_index = after_index.trim_start();
+        let after_label = after_index
+            .strip_prefix("上课时间")
+            .unwrap_or(after_index)
+            .trim_start();
+        if let Some((time, after_time)) = take_bracket(after_label) {
+            items.push(format!("{name}  {index}  {time}"));
+            rest = after_time;
+        } else {
+            items.push(format!("{name}  {index}"));
+            rest = after_index;
+        }
+    }
+    if items.is_empty() {
+        let text = desc.trim().trim_end_matches("冲突").trim();
+        if !text.is_empty() {
+            items.push(text.to_string());
+        }
+    }
+    items
+}
+
+fn take_bracket(input: &str) -> Option<(&str, &str)> {
+    let input = input.strip_prefix('[')?;
+    let end = input.find(']')?;
+    Some((&input[..end], &input[end + 1..]))
 }
 
 fn empty_card(text: &'static str) -> impl IntoElement {
