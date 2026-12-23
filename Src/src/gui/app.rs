@@ -1247,12 +1247,16 @@ impl AppView {
                 cx.notify();
             }))
             .child(
-                GroupBox::new().fill().title(course.number.clone()).child(
+                GroupBox::new().fill().child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_color(rgb(TEXT)).child(course.name.clone()))
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .child(format!("[{}] {}", course.number, course.name)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1554,7 +1558,7 @@ fn conflict_list(desc: &str) -> impl IntoElement {
         list = list.child(
             div()
                 .pl_3()
-                .text_color(rgb(TEXT))
+                .text_color(rgb(RED))
                 .child(format!("•  {item}")),
         );
     }
