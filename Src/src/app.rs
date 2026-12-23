@@ -5,7 +5,6 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, TitleBar,
     button::{Button, ButtonVariants},
     label::Label,
-    scroll::ScrollableElement,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -409,13 +408,14 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_1()
+            .min_h_0()
             .bg(rgb(PAGE_BG))
             .child(self.header(cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
-                    .min_h(px(0.))
+                    .min_h_0()
                     .overflow_hidden()
                     .child(self.main_panel(cx))
                     .child(self.sidebar_panel(cx)),
@@ -477,7 +477,7 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_h(px(0.))
+            .min_h_0()
             .overflow_hidden()
             .bg(rgb(WHITE))
             .child(self.filter_bar(student.as_ref(), cx))
@@ -488,9 +488,9 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h(px(0.))
-                    .children(self.course_rows(cx))
-                    .overflow_y_scrollbar(),
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(self.course_rows(cx)),
             )
             .child(
                 div()
@@ -974,7 +974,7 @@ impl AppView {
             }
             Sidebar::None => {}
         }
-        body.overflow_y_scrollbar()
+        body.min_h_0().overflow_y_scroll()
     }
 
     fn confirm_bar(&self, action: ConfirmAction, cx: &mut Context<Self>) -> impl IntoElement {
