@@ -55,9 +55,18 @@ fn login_once() -> Result<String, String> {
     let cred = load(&paths::cred_path())?;
     let school = School::new()?;
     let session = school.login(&cred.username, &cred.password)?;
+    let query = crate::client::CourseQuery {
+        kind: crate::client::CourseKind::Recommend,
+        conflict: "2".to_string(),
+        ..crate::client::CourseQuery::default()
+    };
+    let courses = school.courses(&session.student, &session.token, &query)?;
+    let volunteers = school
+        .volunteers(&session.student, &session.token)
+        .unwrap_or_default();
     let student = session.student;
     Ok(format!(
-        "登录成功 {} {} {} {} 课程 {}",
+        "登录成功 {} {} {} {} 课程 {} 志愿 {}",
         student.number,
         student.name,
         student.batch_name,
@@ -66,6 +75,7 @@ fn login_once() -> Result<String, String> {
         } else {
             "不可选"
         },
-        session.courses.len()
+        courses.total,
+        volunteers.len()
     ))
 }

@@ -8,12 +8,17 @@ use crate::des;
 use crate::ocr;
 
 const BASE: &str = "https://xsxk.nnu.edu.cn/xsxkapp";
+const PAGE_SIZE: u32 = 10;
+
+#[derive(Clone)]
+pub struct School {
+    http: Client,
+}
 
 #[derive(Clone, Debug)]
 pub struct Session {
     pub token: String,
     pub student: Student,
-    pub courses: Vec<Course>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,16 +32,142 @@ pub struct Student {
     pub batch_code: String,
     pub batch_type: String,
     pub campus: String,
+    pub campus_name: String,
     pub strategy: String,
     pub can_select: bool,
+    pub term_label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CourseKind {
+    Recommend,
+    Program,
+    UnProgram,
+    Public,
+    Retake,
+    Sport,
+    Minor,
+    School,
+}
+
+impl CourseKind {
+    pub const ALL: [CourseKind; 8] = [
+        CourseKind::Recommend,
+        CourseKind::Program,
+        CourseKind::UnProgram,
+        CourseKind::Public,
+        CourseKind::Retake,
+        CourseKind::Sport,
+        CourseKind::Minor,
+        CourseKind::School,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            CourseKind::Recommend => "TJKC",
+            CourseKind::Program => "FANKC",
+            CourseKind::UnProgram => "FAWKC",
+            CourseKind::Public => "XGXK",
+            CourseKind::Retake => "CXKC",
+            CourseKind::Sport => "TYKC",
+            CourseKind::Minor => "FXKC",
+            CourseKind::School => "QXKC",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CourseKind::Recommend => "系统推荐课程",
+            CourseKind::Program => "跨年级选课",
+            CourseKind::UnProgram => "跨专业选课",
+            CourseKind::Public => "博雅教育课程",
+            CourseKind::Retake => "重修课程",
+            CourseKind::Sport => "体育课程",
+            CourseKind::Minor => "辅修课程",
+            CourseKind::School => "全校课程查询",
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        !matches!(self, CourseKind::Sport | CourseKind::Minor)
+    }
+
+    pub fn class_rows(self) -> bool {
+        matches!(self, CourseKind::Public | CourseKind::School)
+    }
+
+    fn endpoint(self) -> &'static str {
+        match self {
+            CourseKind::Recommend => "recommendedCourse.do",
+            CourseKind::Public => "publicCourse.do",
+            CourseKind::School => "queryCourse.do",
+            _ => "programCourse.do",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CourseQuery {
+    pub kind: CourseKind,
+    pub page: u32,
+    pub keyword: String,
+    pub conflict: String,
+    pub nature: String,
+    pub category: String,
+}
+
+impl Default for CourseKind {
+    fn default() -> Self {
+        CourseKind::Recommend
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CoursePage {
+    pub total: u32,
+    pub page: u32,
+    pub courses: Vec<Course>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Course {
+    pub number: String,
     pub name: String,
+    pub class_count: String,
+    pub category: String,
+    pub nature: String,
+    pub department: String,
+    pub credit: String,
+    pub selected: bool,
+    pub classes: Vec<TeachingClass>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TeachingClass {
+    pub id: String,
+    pub course_number: String,
+    pub course_name: String,
+    pub course_index: String,
     pub teacher: String,
     pub place: String,
-    pub kind: String,
+    pub capacity: String,
+    pub first_volunteer: String,
+    pub selected_count: String,
+    pub credit: String,
+    pub conflict: bool,
+    pub conflict_desc: String,
+    pub chosen: bool,
+    pub volunteer: String,
+    pub can_operate: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VolunteerItem {
+    pub course_name: String,
+    pub teacher: String,
+    pub place: String,
+    pub volunteer: String,
+    pub teaching_class_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -44,10 +175,6 @@ pub struct Captcha {
     pub token: String,
     pub image: Vec<u8>,
     pub text: String,
-}
-
-pub struct School {
-    http: Client,
 }
 
 impl School {
@@ -168,15 +295,10 @@ impl School {
             .to_string();
         let student = self.student(&number, &token)?;
         self.enter_elective(&student, &token)?;
-        let courses = self.courses(&student, &token).unwrap_or_default();
-        Ok(Session {
-            token,
-            student,
-            courses,
-        })
+        Ok(Session { token, student })
     }
 
-    fn student(&self, number: &str, token: &str) -> Result<Student, String> {
+    pub fn student(&self, number: &str, token: &str) -> Result<Student, String> {
         let url = format!(
             "{BASE}/sys/xsxkapp/student/{number}.do?timestamp={}",
             now_ms()
@@ -188,20 +310,28 @@ impl School {
         let data = &value["data"];
         let batches = data["electiveBatchList"].as_array();
         let batch = batches.and_then(|items| items.first());
+        let campus = scalar(data, "campus");
+        let campus_name = campus_label(&campus, data);
+        let batch_name = batch.map(|item| text(item, "name")).unwrap_or_default();
+        let term_label = term_label(batch, &batch_name, &campus_name);
         Ok(Student {
             name: text(data, "name"),
             number: first_text(data, &["number", "code"]),
             college: text(data, "collegeName"),
             department: text(data, "departmentName"),
             grade: text(data, "grade"),
-            batch_name: batch.map(|item| text(item, "name")).unwrap_or_default(),
+            batch_name,
             batch_code: batch.map(|item| scalar(item, "code")).unwrap_or_default(),
-            batch_type: batch.map(|item| text(item, "typeCode")).unwrap_or_default(),
-            campus: scalar(data, "campus"),
+            batch_type: batch
+                .map(|item| first_text(item, &["typeCode", "batchType"]))
+                .unwrap_or_default(),
+            campus,
+            campus_name,
             strategy: batch
                 .map(|item| text(item, "tacticName"))
                 .unwrap_or_default(),
             can_select: batch.and_then(|item| item["canSelect"].as_str()) == Some("1"),
+            term_label,
         })
     }
 
@@ -221,64 +351,257 @@ impl School {
             .map_err(|err| format!("进入选课页失败: {err}"))
     }
 
-    fn courses(&self, student: &Student, token: &str) -> Result<Vec<Course>, String> {
-        let kinds = ["FANKC", "TJKC", "FAWKC", "XGXK"];
-        let mut courses = Vec::new();
-        for kind in kinds {
-            let endpoint = if kind == "TJKC" {
-                "recommendedCourse.do"
+    pub fn courses(
+        &self,
+        student: &Student,
+        token: &str,
+        query: &CourseQuery,
+    ) -> Result<CoursePage, String> {
+        let mut data = serde_json::json!({
+            "studentCode": student.number,
+            "campus": student.campus,
+            "electiveBatchCode": student.batch_code,
+            "isMajor": if query.kind == CourseKind::Minor { "0" } else { "1" },
+            "teachingClassType": query.kind.code(),
+        });
+        if query.kind != CourseKind::School {
+            data["checkConflict"] = Value::String(if query.conflict.is_empty() {
+                "2".to_string()
             } else {
-                "programCourse.do"
-            };
-            let setting = serde_json::json!({
-                "data": {
-                    "studentCode": student.number,
-                    "campus": student.campus,
-                    "electiveBatchCode": student.batch_code,
-                    "teachingClassType": kind,
-                    "isMajor": "1",
-                },
-                "pageSize": "10",
-                "pageNumber": "1",
-                "order": "",
-                "orderBy": "courseNumber",
+                query.conflict.clone()
             });
-            let value = self
+        }
+        data["queryContent"] = Value::String(query_content(query));
+        let setting = serde_json::json!({
+            "data": data,
+            "pageSize": PAGE_SIZE.to_string(),
+            "pageNumber": query.page.to_string(),
+            "order": "",
+        });
+        let mut form = vec![("querySetting", setting.to_string())];
+        if query.kind == CourseKind::School {
+            form.push(("electiveBatchCode", student.batch_code.clone()));
+        }
+        let value = self
+            .http
+            .post(format!(
+                "{BASE}/sys/xsxkapp/elective/{}",
+                query.kind.endpoint()
+            ))
+            .header("token", token)
+            .form(&form)
+            .send()
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("读取课程失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"]
+                .as_str()
+                .unwrap_or("读取课程失败")
+                .to_string());
+        }
+        let rows = value["dataList"]
+            .as_array()
+            .or_else(|| value["data"]["rows"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total = scalar_u32(&value, "totalCount").unwrap_or(rows.len() as u32);
+        let courses = rows
+            .iter()
+            .map(|row| parse_course(row, query.kind.class_rows()))
+            .collect();
+        Ok(CoursePage {
+            total,
+            page: query.page,
+            courses,
+        })
+    }
+
+    pub fn volunteers(
+        &self,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<VolunteerItem>, String> {
+        let mut items = Vec::new();
+        items.extend(self.volunteer_list(
+            "volunteerResult.do",
+            student,
+            token,
+        )?);
+        items.extend(self.volunteer_list(
+            "publicCourseResult.do",
+            student,
+            token,
+        )?);
+        Ok(items)
+    }
+
+    fn volunteer_list(
+        &self,
+        endpoint: &str,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<VolunteerItem>, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/{endpoint}?timestamp={}",
+            now_ms()
+        );
+        let value: Value = self
+            .http
+            .get(url)
+            .header("token", token)
+            .query(&[
+                ("studentCode", student.number.as_str()),
+                ("electiveBatchCode", student.batch_code.as_str()),
+            ])
+            .send()
+            .and_then(|response| response.json())
+            .map_err(|err| format!("读取已选志愿失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Ok(Vec::new());
+        }
+        let rows = value["dataList"].as_array().cloned().unwrap_or_default();
+        Ok(rows
+            .iter()
+            .filter(|row| text(row, "isTest") != "1")
+            .map(|row| VolunteerItem {
+                course_name: first_text(row, &["courseName", "KCM", "name"]),
+                teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
+                place: first_text(row, &["teachingPlace", "SKSJDD"]),
+                volunteer: first_text(row, &["chooseVolunteer", "volunteerName", "zy"]),
+                teaching_class_id: first_text(row, &["teachingClassID", "teachingClassId"]),
+            })
+            .collect())
+    }
+
+    pub fn unsuccessful(
+        &self,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<String>, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/unsuccessful.do?isRead=1&studentCode={}&electiveBatchCode={}&timestamp={}",
+            student.number,
+            student.batch_code,
+            now_ms()
+        );
+        let value = self.get_json(&url, Some(token))?;
+        if value["code"].as_str() != Some("1") {
+            return Ok(Vec::new());
+        }
+        let rows = value["dataList"].as_array().cloned().unwrap_or_default();
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let name = first_text(row, &["courseName", "KCM"]);
+                let reason = first_text(row, &["reason", "msg", "failReason"]);
+                if reason.is_empty() {
+                    name
+                } else {
+                    format!("{name}  {reason}")
+                }
+            })
+            .filter(|item| !item.is_empty())
+            .collect())
+    }
+
+    pub fn add_volunteer(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+        volunteer: &str,
+    ) -> Result<String, String> {
+        let add = serde_json::json!({
+            "data": {
+                "operationType": "1",
+                "studentCode": student.number,
+                "electiveBatchCode": student.batch_code,
+                "teachingClassId": teaching_class_id,
+                "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
+                "campus": student.campus,
+                "teachingClassType": kind.code(),
+                "chooseVolunteer": volunteer,
+            }
+        });
+        let value = self
+            .http
+            .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+            .header("token", token)
+            .form(&[("addParam", add.to_string())])
+            .send()
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("提交志愿失败: {err}"))?;
+        self.finish_operate(student, token, &value, "提交志愿成功")
+    }
+
+    pub fn delete_volunteer(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<String, String> {
+        let delete = serde_json::json!({
+            "data": {
+                "operationType": "2",
+                "studentCode": student.number,
+                "electiveBatchCode": student.batch_code,
+                "teachingClassId": teaching_class_id,
+                "isMajor": "1",
+            }
+        });
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/deleteVolunteer.do?timestamp={}",
+            now_ms()
+        );
+        let value: Value = self
+            .http
+            .get(url)
+            .header("token", token)
+            .query(&[("deleteParam", delete.to_string())])
+            .send()
+            .and_then(|response| response.json())
+            .map_err(|err| format!("退选失败: {err}"))?;
+        self.finish_operate(student, token, &value, "退选成功")
+    }
+
+    fn finish_operate(
+        &self,
+        student: &Student,
+        token: &str,
+        value: &Value,
+        ok: &str,
+    ) -> Result<String, String> {
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
+        }
+        for _ in 0..10 {
+            let status = self
                 .http
-                .post(format!("{BASE}/sys/xsxkapp/elective/{endpoint}"))
+                .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
                 .header("token", token)
-                .form(&[("querySetting", setting.to_string())])
+                .form(&[("studentCode", student.number.as_str())])
                 .send()
                 .and_then(|response| response.json::<Value>())
-                .map_err(|err| format!("读取课程失败: {err}"))?;
-            if value["code"].as_str() != Some("1") {
-                continue;
-            }
-            let rows = value["dataList"]
-                .as_array()
-                .or_else(|| value["data"]["rows"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            for row in rows {
-                let name = first_text(&row, &["courseName", "KCM", "name"]);
-                if name.is_empty() {
-                    continue;
+                .map_err(|err| format!("查询处理进度失败: {err}"))?;
+            match status["code"].as_str() {
+                Some("1") => return Ok(ok.to_string()),
+                Some("-1") => {
+                    return Err(status["msg"].as_str().unwrap_or("操作失败").to_string());
                 }
-                courses.push(Course {
-                    name,
-                    teacher: first_text(&row, &["teacherName", "SKJS", "teacher"]),
-                    place: first_text(&row, &["teachingPlace", "SKSJDD", "place"]),
-                    kind: kind.to_string(),
-                });
-                if courses.len() >= 12 {
-                    return Ok(courses);
-                }
-            }
-            if !courses.is_empty() && student.can_select {
-                break;
+                _ => std::thread::sleep(std::time::Duration::from_secs(1)),
             }
         }
-        Ok(courses)
+        Err("请求超时, 请稍后再试".to_string())
+    }
+
+    pub fn logout(&self, token: &str) -> Result<(), String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/student/logout.do?timestamp={}",
+            now_ms()
+        );
+        let _ = self.get_json(&url, Some(token));
+        Ok(())
     }
 
     fn get_json(&self, url: &str, token: Option<&str>) -> Result<Value, String> {
@@ -291,6 +614,131 @@ impl School {
             .and_then(|response| response.error_for_status())
             .and_then(|response| response.json())
             .map_err(|err| format!("请求 {url} 失败: {err}"))
+    }
+}
+
+fn query_content(query: &CourseQuery) -> String {
+    let mut parts = Vec::new();
+    if !query.nature.is_empty() {
+        parts.push(format!("KCXZ:{}", query.nature));
+    }
+    if !query.category.is_empty() {
+        parts.push(format!("KCLB:{}", query.category));
+    }
+    if !query.keyword.trim().is_empty() {
+        parts.push(
+            query
+                .keyword
+                .trim()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\""),
+        );
+    }
+    parts.join(",")
+}
+
+fn parse_course(row: &Value, class_row: bool) -> Course {
+    let classes = if class_row {
+        vec![parse_class(row)]
+    } else {
+        row["tcList"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(parse_class)
+            .collect()
+    };
+    let class_count = if class_row {
+        "1".to_string()
+    } else {
+        let count = first_text(row, &["number", "classCount"]);
+        if count.is_empty() {
+            classes.len().to_string()
+        } else {
+            count
+        }
+    };
+    Course {
+        number: first_text(row, &["courseNumber", "KCH"]),
+        name: first_text(row, &["courseName", "KCM", "name"]),
+        class_count,
+        category: first_text(row, &["typeName", "courseTypeName", "publicCourseTypeName"]),
+        nature: first_text(row, &["courseNatureName", "KCXZ"]),
+        department: first_text(row, &["departmentName", "KKDW"]),
+        credit: number_text(row, "credit"),
+        selected: row["selected"].as_bool().unwrap_or(false)
+            || classes.iter().any(|item| item.chosen),
+        classes,
+    }
+}
+
+fn parse_class(row: &Value) -> TeachingClass {
+    TeachingClass {
+        id: first_text(row, &["teachingClassID", "teachingClassId"]),
+        course_number: first_text(row, &["courseNumber", "KCH"]),
+        course_name: first_text(row, &["courseName", "KCM"]),
+        course_index: first_text(row, &["courseIndex", "KXH"]),
+        teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
+        place: first_text(row, &["teachingPlace", "SKSJDD"]),
+        capacity: number_text(row, "classCapacity"),
+        first_volunteer: number_text(row, "numberOfFirstVolunteer"),
+        selected_count: number_text(row, "numberOfSelected"),
+        credit: number_text(row, "credit"),
+        conflict: text(row, "isConflict") == "1",
+        conflict_desc: text(row, "conflictDesc"),
+        chosen: text(row, "isChoose") != "0" && !text(row, "isChoose").is_empty()
+            || !text(row, "chooseVolunteer").is_empty(),
+        volunteer: text(row, "chooseVolunteer"),
+        can_operate: text(row, "canOperate") != "0",
+    }
+}
+
+fn clean_teacher(raw: &str) -> String {
+    raw.split(',')
+        .map(|item| item.split('|').next().unwrap_or(item).trim())
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn campus_label(campus: &str, data: &Value) -> String {
+    let named = first_text(data, &["campusName", "xqmc"]);
+    if !named.is_empty() {
+        return named;
+    }
+    match campus {
+        "2" => "仙林校区".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn term_label(batch: Option<&Value>, batch_name: &str, campus_name: &str) -> String {
+    if let Some(batch) = batch {
+        let year = first_text(batch, &["schoolYear", "xn"]);
+        let term = first_text(batch, &["semesterName", "xq"]);
+        let weeks = first_text(batch, &["weekName", "zc"]);
+        if !year.is_empty() {
+            let mut label = year;
+            if !term.is_empty() {
+                label.push_str(&term);
+            }
+            if !weeks.is_empty() {
+                label.push(' ');
+                label.push_str(&weeks);
+            }
+            if !campus_name.is_empty() {
+                label.push(' ');
+                label.push_str(campus_name);
+            }
+            return label;
+        }
+    }
+    if campus_name.is_empty() {
+        batch_name.to_string()
+    } else {
+        format!("{batch_name}  {campus_name}")
     }
 }
 
@@ -315,12 +763,41 @@ fn scalar(value: &Value, key: &str) -> String {
     if let Some(number) = value[key].as_u64() {
         return number.to_string();
     }
+    if let Some(number) = value[key].as_f64() {
+        return number.to_string();
+    }
     String::new()
+}
+
+fn scalar_u32(value: &Value, key: &str) -> Option<u32> {
+    if let Some(number) = value[key].as_u64() {
+        return Some(number as u32);
+    }
+    if let Some(number) = value[key].as_i64() {
+        return Some(number as u32);
+    }
+    value[key].as_str()?.parse().ok()
+}
+
+fn number_text(value: &Value, key: &str) -> String {
+    let text = scalar(value, key);
+    if text.is_empty() {
+        first_text(value, &[key])
+    } else {
+        text
+    }
 }
 
 fn first_text(value: &Value, keys: &[&str]) -> String {
     keys.iter()
-        .map(|key| text(value, key))
+        .map(|key| {
+            let text = text(value, key);
+            if text.is_empty() {
+                scalar(value, key)
+            } else {
+                text
+            }
+        })
         .find(|item| !item.is_empty())
         .unwrap_or_default()
 }
