@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::auth::{des, ocr};
@@ -119,11 +120,16 @@ impl CourseKind {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CourseQuery {
     pub kind: CourseKind,
     pub page: u32,
     pub keyword: String,
+    pub teacher: String,
+    pub week: u32,
+    pub weekday: String,
+    pub section: String,
+    pub term: String,
     pub conflict: String,
     pub nature: String,
     pub category: String,
@@ -135,14 +141,36 @@ impl Default for CourseKind {
     }
 }
 
-#[derive(Clone, Debug)]
+impl serde::Serialize for CourseKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CourseKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Ok(match code.as_str() {
+            "FANKC" => CourseKind::Program,
+            "FAWKC" => CourseKind::UnProgram,
+            "XGXK" => CourseKind::Public,
+            "CXKC" => CourseKind::Retake,
+            "TYKC" => CourseKind::Sport,
+            "FXKC" => CourseKind::Minor,
+            "QXKC" => CourseKind::School,
+            _ => CourseKind::Recommend,
+        })
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CoursePage {
     pub total: u32,
     pub page: u32,
     pub courses: Vec<Course>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Course {
     pub number: String,
     pub name: String,
@@ -155,7 +183,7 @@ pub struct Course {
     pub classes: Vec<TeachingClass>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TeachingClass {
     pub id: String,
     pub course_number: String,
@@ -172,15 +200,53 @@ pub struct TeachingClass {
     pub chosen: bool,
     pub volunteer: String,
     pub can_operate: bool,
+    pub school_term: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VolunteerItem {
+    pub course_number: String,
     pub course_name: String,
+    pub course_index: String,
     pub teacher: String,
     pub place: String,
     pub volunteer: String,
     pub teaching_class_id: String,
+    pub department: String,
+    pub credit: String,
+    pub nature: String,
+    pub category: String,
+    pub capacity: String,
+    pub first_volunteer: String,
+    pub campus: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct UnsuccessfulItem {
+    pub date: String,
+    pub course_name: String,
+    pub course_index: String,
+    pub teacher: String,
+    pub result: String,
+    pub teaching_class_id: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TimetableSlot {
+    pub teaching_class_id: String,
+    pub course_number: String,
+    pub course_name: String,
+    pub course_index: String,
+    pub teacher: String,
+    pub place: String,
+    pub week_name: String,
+    pub week: String,
+    pub day: u32,
+    pub begin_section: u32,
+    pub end_section: u32,
+    pub start_time: String,
+    pub end_time: String,
+    pub school_term: String,
 }
 
 #[derive(Clone, Debug)]
@@ -496,20 +562,18 @@ impl School {
             return Ok(Vec::new());
         }
         let rows = value["dataList"].as_array().cloned().unwrap_or_default();
-        Ok(rows
-            .iter()
-            .filter(|row| text(row, "isTest") != "1")
-            .map(|row| VolunteerItem {
-                course_name: first_text(row, &["courseName", "KCM", "name"]),
-                teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
-                place: first_text(row, &["teachingPlace", "SKSJDD"]),
-                volunteer: first_text(row, &["chooseVolunteer", "volunteerName", "zy"]),
-                teaching_class_id: first_text(row, &["teachingClassID", "teachingClassId"]),
-            })
-            .collect())
+        let mut items = Vec::new();
+        for row in rows {
+            items.extend(parse_volunteer_row(&row));
+        }
+        Ok(items)
     }
 
-    pub fn unsuccessful(&self, student: &Student, token: &str) -> Result<Vec<String>, String> {
+    pub fn unsuccessful(
+        &self,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<UnsuccessfulItem>, String> {
         let url = format!(
             "{BASE}/sys/xsxkapp/elective/unsuccessful.do?isRead=1&studentCode={}&electiveBatchCode={}&timestamp={}",
             student.number,
@@ -521,19 +585,43 @@ impl School {
             return Ok(Vec::new());
         }
         let rows = value["dataList"].as_array().cloned().unwrap_or_default();
-        Ok(rows
-            .iter()
-            .map(|row| {
-                let name = first_text(row, &["courseName", "KCM"]);
-                let reason = first_text(row, &["reason", "msg", "failReason"]);
-                if reason.is_empty() {
-                    name
-                } else {
-                    format!("{name}  {reason}")
-                }
-            })
-            .filter(|item| !item.is_empty())
-            .collect())
+        Ok(rows.iter().map(parse_unsuccessful).collect())
+    }
+
+    pub fn timetable(&self, student: &Student, token: &str) -> Result<Vec<TimetableSlot>, String> {
+        self.timetable_list("teachingTime.do", student, token)
+    }
+
+    pub fn unarranged(&self, student: &Student, token: &str) -> Result<Vec<TimetableSlot>, String> {
+        self.timetable_list("noArranged.do", student, token)
+    }
+
+    fn timetable_list(
+        &self,
+        endpoint: &str,
+        student: &Student,
+        token: &str,
+    ) -> Result<Vec<TimetableSlot>, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/{endpoint}?timestamp={}",
+            now_ms()
+        );
+        let value: Value = self
+            .http
+            .get(url)
+            .header("token", token)
+            .query(&[
+                ("studentCode", student.number.as_str()),
+                ("electiveBatchCode", student.batch_code.as_str()),
+            ])
+            .send()
+            .and_then(|response| response.json())
+            .map_err(|err| format!("读取课表失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"].as_str().unwrap_or("读取课表失败").to_string());
+        }
+        let rows = value["dataList"].as_array().cloned().unwrap_or_default();
+        Ok(rows.iter().map(parse_slot).collect())
     }
 
     pub fn add_volunteer(
@@ -673,16 +761,57 @@ fn query_content(query: &CourseQuery) -> String {
     if !query.category.is_empty() {
         parts.push(format!("KCLB:{}", query.category));
     }
-    if !query.keyword.trim().is_empty() {
-        parts.push(
-            query
-                .keyword
-                .trim()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\""),
-        );
+    for text in [
+        query.keyword.trim(),
+        query.teacher.trim(),
+        query.weekday.trim(),
+        query.section.trim(),
+    ] {
+        if !text.is_empty() {
+            parts.push(text.replace('\\', "\\\\").replace('"', "\\\""));
+        }
     }
     parts.join(",")
+}
+
+pub fn course_matches(course: &Course, query: &CourseQuery) -> bool {
+    if !query.term.is_empty() {
+        let term_ok = course.classes.iter().any(|class| {
+            class.school_term.is_empty()
+                || class.school_term.contains(&query.term)
+                || query.term.contains(&class.school_term)
+        }) || course.classes.is_empty();
+        if !term_ok {
+            return false;
+        }
+    }
+    if query.week > 0 {
+        let week_ok = course
+            .classes
+            .iter()
+            .any(|class| place_has_week(&class.place, query.week));
+        if !week_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn place_has_week(place: &str, week: u32) -> bool {
+    if week == 0 {
+        return true;
+    }
+    if let Some(range) = place.split_whitespace().find(|part| part.contains('周')) {
+        let digits = range.trim_end_matches('周');
+        if let Some((start, end)) = digits.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) {
+                return week >= start && week <= end;
+            }
+        } else if let Ok(only) = digits.parse::<u32>() {
+            return week == only;
+        }
+    }
+    true
 }
 
 fn parse_course(row: &Value, class_row: bool) -> Course {
@@ -721,6 +850,105 @@ fn parse_course(row: &Value, class_row: bool) -> Course {
     }
 }
 
+fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
+    let course_number = first_text(row, &["courseNumber", "KCH"]);
+    let course_name = first_text(row, &["courseName", "KCM", "name"]);
+    let credit = number_text(row, "credit");
+    let campus = first_text(row, &["campusName"]);
+    let category = first_text(row, &["typeName", "courseTypeName"]);
+    let nature = first_text(row, &["courseNatureName", "KCXZ"]);
+    let department = first_text(row, &["departmentName", "KKDW"]);
+    if let Some(classes) = row["tcList"].as_array() {
+        return classes
+            .iter()
+            .filter(|item| text(item, "isTest") != "1")
+            .map(|item| VolunteerItem {
+                course_number: first_text(item, &["courseNumber", "KCH"]).if_empty(&course_number),
+                course_name: course_name.clone(),
+                course_index: first_text(item, &["courseIndex", "KXH"]),
+                teacher: clean_teacher(&first_text(item, &["teacherName", "SKJS"])),
+                place: first_text(item, &["teachingPlace", "SKSJDD"]),
+                volunteer: first_text(item, &["chooseVolunteer", "volunteerName", "zy"]),
+                teaching_class_id: first_text(item, &["teachingClassID", "teachingClassId"]),
+                department: first_text(item, &["departmentName", "KKDW"]).if_empty(&department),
+                credit: credit.clone(),
+                nature: first_text(item, &["courseNatureName", "KCXZ"]).if_empty(&nature),
+                category: first_text(item, &["courseTypeName", "typeName"]).if_empty(&category),
+                capacity: number_text(item, "classCapacity"),
+                first_volunteer: number_text(item, "numberOfFirstVolunteer"),
+                campus: campus.clone(),
+            })
+            .collect();
+    }
+    if text(row, "isTest") == "1" {
+        return Vec::new();
+    }
+    vec![VolunteerItem {
+        course_number,
+        course_name,
+        course_index: first_text(row, &["courseIndex", "KXH"]),
+        teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
+        place: first_text(row, &["teachingPlace", "SKSJDD"]),
+        volunteer: first_text(row, &["chooseVolunteer", "volunteerName", "zy"]),
+        teaching_class_id: first_text(row, &["teachingClassID", "teachingClassId"]),
+        department,
+        credit,
+        nature,
+        category,
+        capacity: number_text(row, "classCapacity"),
+        first_volunteer: number_text(row, "numberOfFirstVolunteer"),
+        campus,
+    }]
+}
+
+fn parse_unsuccessful(row: &Value) -> UnsuccessfulItem {
+    let date = first_text(row, &["deleteOperateTime", "operateTime"]);
+    UnsuccessfulItem {
+        date: date.chars().take(10).collect(),
+        course_name: first_text(row, &["courseName", "KCM"]),
+        course_index: first_text(row, &["courseIndex", "KXH"]),
+        teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
+        result: first_text(
+            row,
+            &["deleteOperateTypeName", "reason", "failReason", "msg"],
+        ),
+        teaching_class_id: first_text(row, &["teachingClassID", "teachingClassId"]),
+    }
+}
+
+fn parse_slot(row: &Value) -> TimetableSlot {
+    TimetableSlot {
+        teaching_class_id: first_text(row, &["teachingClassID", "teachingClassId"]),
+        course_number: first_text(row, &["courseNumber", "KCH"]),
+        course_name: first_text(row, &["courseName", "KCM"]),
+        course_index: first_text(row, &["courseIndex", "KXH"]),
+        teacher: clean_teacher(&first_text(row, &["teacherName", "SKJS"])),
+        place: first_text(row, &["teachingPlace", "SKSJDD"]),
+        week_name: first_text(row, &["weekName"]),
+        week: first_text(row, &["week"]),
+        day: scalar_u32(row, "dayOfWeek").unwrap_or(0),
+        begin_section: scalar_u32(row, "beginSection").unwrap_or(0),
+        end_section: scalar_u32(row, "endSection").unwrap_or(0),
+        start_time: first_text(row, &["startTime"]),
+        end_time: first_text(row, &["endTime"]),
+        school_term: first_text(row, &["schoolTerm"]),
+    }
+}
+
+trait IfEmpty {
+    fn if_empty(self, fallback: &str) -> String;
+}
+
+impl IfEmpty for String {
+    fn if_empty(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.to_string()
+        } else {
+            self
+        }
+    }
+}
+
 fn parse_class(row: &Value) -> TeachingClass {
     TeachingClass {
         id: first_text(row, &["teachingClassID", "teachingClassId"]),
@@ -739,6 +967,7 @@ fn parse_class(row: &Value) -> TeachingClass {
             || !text(row, "chooseVolunteer").is_empty(),
         volunteer: text(row, "chooseVolunteer"),
         can_operate: text(row, "canOperate") != "0",
+        school_term: first_text(row, &["schoolTerm"]),
     }
 }
 

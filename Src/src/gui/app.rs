@@ -1,4 +1,5 @@
 use std::fs;
+use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -9,7 +10,8 @@ use gpui_kit::component::sidebar::{
 };
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable as _, TitleBar, label::Label,
+    ActiveTheme, Disableable, IconName, Sizable as _, TitleBar, VirtualListScrollHandle,
+    label::Label, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,7 +19,8 @@ use gpui_kit::*;
 use super::theme;
 use crate::analyse;
 use crate::api::{
-    Course, CourseKind, CoursePage, CourseQuery, School, Session, TeachingClass, VolunteerItem,
+    Course, CourseKind, CoursePage, CourseQuery, School, Session, TeachingClass, TimetableSlot,
+    UnsuccessfulItem, VolunteerItem, course_matches,
 };
 use crate::auth::{self, cred};
 use crate::kernel;
@@ -41,8 +44,11 @@ struct AppView {
     username: Entity<InputState>,
     password: Entity<InputState>,
     search: Entity<InputState>,
+    query_name: Entity<InputState>,
+    query_teacher: Entity<InputState>,
     status: SharedString,
     busy: bool,
+    loading_more: bool,
     captcha: Option<SharedString>,
     captcha_path: Option<std::path::PathBuf>,
     school: Option<School>,
@@ -52,9 +58,15 @@ struct AppView {
     kind: CourseKind,
     query: CourseQuery,
     course_page: CoursePage,
+    course_sizes: Rc<Vec<Size<Pixels>>>,
+    course_scroll: VirtualListScrollHandle,
     expanded: Option<usize>,
     selected: Vec<VolunteerItem>,
-    unsuccessful: Vec<String>,
+    unsuccessful: Vec<UnsuccessfulItem>,
+    timetable: Vec<TimetableSlot>,
+    unarranged: Vec<TimetableSlot>,
+    timetable_week: u32,
+    selected_slot: Option<usize>,
     confirm: Option<ConfirmAction>,
     latency_ms: Option<u128>,
     online_users: String,
@@ -197,6 +209,8 @@ impl AppView {
             state
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索课程"));
+        let query_name = cx.new(|cx| InputState::new(window, cx).placeholder("课程名称或课号"));
+        let query_teacher = cx.new(|cx| InputState::new(window, cx).placeholder("老师姓名"));
         let status = if loaded.is_some() {
             "已填入 Res/cred.env, 点击登录"
         } else {
@@ -206,8 +220,11 @@ impl AppView {
             username,
             password,
             search,
+            query_name,
+            query_teacher,
             status: status.into(),
             busy: false,
+            loading_more: false,
             captcha: None,
             captcha_path: None,
             school: None,
@@ -225,9 +242,15 @@ impl AppView {
                 page: 0,
                 courses: Vec::new(),
             },
+            course_sizes: Rc::new(Vec::new()),
+            course_scroll: VirtualListScrollHandle::new(),
             expanded: None,
             selected: Vec::new(),
             unsuccessful: Vec::new(),
+            timetable: Vec::new(),
+            unarranged: Vec::new(),
+            timetable_week: 0,
+            selected_slot: None,
             confirm: None,
             latency_ms: None,
             online_users: "--".to_string(),
@@ -348,10 +371,11 @@ impl AppView {
                 self.query.page = 0;
                 self.reload_courses(cx);
             }
-            Nav::Query(_) => {
+            Nav::Query(page) => {
                 self.kind = CourseKind::School;
                 self.query.kind = CourseKind::School;
                 self.query.page = 0;
+                self.apply_query_mode(page, cx);
                 self.reload_courses(cx);
             }
             Nav::Personal(PersonalPage::Unsuccessful) => {
@@ -360,6 +384,9 @@ impl AppView {
             }
             Nav::Personal(PersonalPage::Selected) => {
                 self.reload_selected(cx);
+            }
+            Nav::Personal(PersonalPage::Timetable) => {
+                self.load_timetable(cx);
             }
             _ => cx.notify(),
         }
@@ -375,19 +402,52 @@ impl AppView {
         if self.busy {
             return;
         }
-        self.query.keyword = self.search.read(cx).value().to_string();
+        if matches!(self.nav, Nav::Manual(_)) {
+            self.query.keyword = self.search.read(cx).value().to_string();
+            self.query.teacher.clear();
+            self.query.week = 0;
+            self.query.weekday.clear();
+            self.query.section.clear();
+        }
         self.query.kind = self.kind;
+        self.query.page = 0;
         let query = self.query.clone();
+        let cache_key =
+            course_cache_key(&session.student.number, &session.student.batch_code, &query);
+        if let Some(cached) = store::get_json::<CoursePage>(&cache_key) {
+            self.course_page = cached;
+            self.refresh_course_sizes();
+            self.status = format!(
+                "{}  共 {} 门  已用缓存",
+                self.kind.label(),
+                self.course_page.total
+            )
+            .into();
+        }
         self.busy = true;
-        self.status = "正在加载课程...".into();
+        self.loading_more = false;
+        if self.course_page.courses.is_empty() {
+            self.status = "正在加载课程...".into();
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let courses = school.all_courses(&session.student, &session.token, &query)?;
+                    let mut courses = school.courses(&session.student, &session.token, &query)?;
+                    courses
+                        .courses
+                        .retain(|course| course_matches(course, &query));
                     let selected = phase::selected(&school, &session.student, &session.token)
                         .unwrap_or_default();
+                    store::put_json(&cache_key, &courses);
+                    store::put_json(
+                        &format!(
+                            "selected:{}:{}",
+                            session.student.number, session.student.batch_code
+                        ),
+                        &selected,
+                    );
                     Ok::<_, String>((courses, selected, started.elapsed().as_millis()))
                 })
                 .await;
@@ -404,6 +464,7 @@ impl AppView {
                         this.status =
                             format!("{}  共 {} 门", this.kind.label(), courses.total).into();
                         this.course_page = courses;
+                        this.refresh_course_sizes();
                         this.selected = selected;
                         this.latency_ms = Some(latency);
                         this.expanded = keep
@@ -420,6 +481,134 @@ impl AppView {
                                     Some(0)
                                 }
                             });
+                        if this.course_page.courses.len() < 8
+                            && ((this.course_page.page + 1) * 10) < this.course_page.total
+                        {
+                            this.load_more_courses(cx);
+                        }
+                    }
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_more_courses(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.loading_more {
+            return;
+        }
+        let loaded = ((self.course_page.page + 1) * 10) as usize;
+        if loaded >= self.course_page.total as usize {
+            return;
+        }
+        let Some(school) = self.school.clone() else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mut query = self.query.clone();
+        query.page = self.course_page.page + 1;
+        self.loading_more = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut page = school.courses(&session.student, &session.token, &query)?;
+                    page.courses.retain(|course| course_matches(course, &query));
+                    Ok::<_, String>(page)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.loading_more = false;
+                if let Ok(page) = result {
+                    this.course_page.page = page.page;
+                    this.course_page.total = page.total;
+                    this.course_page.courses.extend(page.courses);
+                    this.refresh_course_sizes();
+                    this.status = format!(
+                        "{}  已显示 {} / {}",
+                        this.kind.label(),
+                        this.course_page.courses.len(),
+                        this.course_page.total
+                    )
+                    .into();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_course_sizes(&mut self) {
+        self.course_sizes = Rc::new(
+            self.course_page
+                .courses
+                .iter()
+                .map(|_| size(px(360.), px(148.)))
+                .collect(),
+        );
+    }
+
+    fn apply_query_mode(&mut self, page: QueryPage, cx: &mut Context<Self>) {
+        self.query.keyword.clear();
+        self.query.teacher.clear();
+        self.query.weekday.clear();
+        self.query.section.clear();
+        match page {
+            QueryPage::Name => {
+                self.query.keyword = self.query_name.read(cx).value().to_string();
+            }
+            QueryPage::Teacher => {
+                self.query.teacher = self.query_teacher.read(cx).value().to_string();
+            }
+            QueryPage::Time => {}
+        }
+    }
+
+    fn load_timetable(&mut self, cx: &mut Context<Self>) {
+        let Some(school) = self.school.clone() else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let cache_key = format!(
+            "timetable:{}:{}",
+            session.student.number, session.student.batch_code
+        );
+        if let Some(cached) = store::get_json::<Vec<TimetableSlot>>(&cache_key) {
+            self.timetable = cached;
+        }
+        self.busy = true;
+        self.status = "正在加载课表...".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut slots = school.timetable(&session.student, &session.token)?;
+                    let unarranged = school
+                        .unarranged(&session.student, &session.token)
+                        .unwrap_or_default();
+                    let selected = phase::selected(&school, &session.student, &session.token)
+                        .unwrap_or_default();
+                    fill_slot_details(&mut slots, &selected);
+                    store::put_json(&cache_key, &slots);
+                    Ok::<_, String>((slots, unarranged, selected))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok((slots, unarranged, selected)) => {
+                        this.timetable = slots;
+                        this.unarranged = unarranged;
+                        this.selected = selected;
+                        this.status = format!("课表  {} 门次", this.timetable.len()).into();
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -437,6 +626,12 @@ impl AppView {
         let Some(session) = self.session.clone() else {
             return;
         };
+        if let Some(cached) = store::get_json::<Vec<VolunteerItem>>(&format!(
+            "selected:{}:{}",
+            session.student.number, session.student.batch_code
+        )) {
+            self.selected = cached;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -446,6 +641,15 @@ impl AppView {
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
                     this.selected = items;
+                    if let Some(session) = &this.session {
+                        store::put_json(
+                            &format!(
+                                "selected:{}:{}",
+                                session.student.number, session.student.batch_code
+                            ),
+                            &this.selected,
+                        );
+                    }
                 }
                 cx.notify();
             })
@@ -461,6 +665,13 @@ impl AppView {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let cache_key = format!(
+            "unsuccessful:{}:{}",
+            session.student.number, session.student.batch_code
+        );
+        if let Some(cached) = store::get_json::<Vec<UnsuccessfulItem>>(&cache_key) {
+            self.unsuccessful = cached;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(
@@ -470,6 +681,15 @@ impl AppView {
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
                     this.unsuccessful = items;
+                    if let Some(session) = &this.session {
+                        store::put_json(
+                            &format!(
+                                "unsuccessful:{}:{}",
+                                session.student.number, session.student.batch_code
+                            ),
+                            &this.unsuccessful,
+                        );
+                    }
                 }
                 cx.notify();
             })
@@ -829,9 +1049,7 @@ impl AppView {
             Nav::Personal(PersonalPage::Unsuccessful) => {
                 self.unsuccessful_page().into_any_element()
             }
-            Nav::Personal(PersonalPage::Timetable) => self
-                .placeholder_page("个人", "课表", "课表接口下一阶段再接")
-                .into_any_element(),
+            Nav::Personal(PersonalPage::Timetable) => self.timetable_page(cx).into_any_element(),
             Nav::Rush(page) => self
                 .placeholder_page("抢课", page.label(), rush::note())
                 .into_any_element(),
@@ -924,14 +1142,139 @@ impl AppView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .px_5()
-                    .pt_4()
-                    .text_color(rgb(HINT))
-                    .child(page.placeholder()),
-            )
-            .child(self.course_board(cx, false))
+            .child(self.query_bar(page, cx))
+            .child(self.course_board_body(cx, false))
+    }
+
+    fn query_bar(&self, page: QueryPage, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = div()
+            .px_5()
+            .py_3()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
+        match page {
+            QueryPage::Name => {
+                bar = bar
+                    .child(div().w(px(280.)).child(Input::new(&self.query_name)))
+                    .child(
+                        Button::new("query-name")
+                            .primary()
+                            .label("按名称查询")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_query_mode(QueryPage::Name, cx);
+                                this.reload_courses(cx);
+                            })),
+                    );
+            }
+            QueryPage::Teacher => {
+                bar = bar
+                    .child(div().w(px(280.)).child(Input::new(&self.query_teacher)))
+                    .child(
+                        Button::new("query-teacher")
+                            .primary()
+                            .label("按老师查询")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_query_mode(QueryPage::Teacher, cx);
+                                this.reload_courses(cx);
+                            })),
+                    );
+            }
+            QueryPage::Time => {
+                bar = bar.child(self.time_filters(cx));
+            }
+        }
+        bar
+    }
+
+    fn time_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let term = self
+            .session
+            .as_ref()
+            .map(|session| session.student.term_label.clone())
+            .unwrap_or_else(|| "当前学期".to_string());
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Tag::info().child(term));
+        row = row.child(self.time_chip("全部周", self.query.week == 0, cx, |this| {
+            this.query.week = 0;
+        }));
+        for week in 1..=18 {
+            row = row.child(self.time_chip(
+                format!("{week}周"),
+                self.query.week == week,
+                cx,
+                move |this| this.query.week = week,
+            ));
+        }
+        for day in [
+            "星期一",
+            "星期二",
+            "星期三",
+            "星期四",
+            "星期五",
+            "星期六",
+            "星期日",
+        ] {
+            let selected = self.query.weekday == day;
+            row = row.child(self.time_chip(day, selected, cx, move |this| {
+                this.query.weekday = if this.query.weekday == day {
+                    String::new()
+                } else {
+                    day.to_string()
+                };
+            }));
+        }
+        for section in 1..=12 {
+            let label = format!("{section}节");
+            let selected = self.query.section == label;
+            row = row.child(self.time_chip(label.clone(), selected, cx, move |this| {
+                this.query.section = if this.query.section == label {
+                    String::new()
+                } else {
+                    label.clone()
+                };
+            }));
+        }
+        row.child(
+            Button::new("query-time")
+                .primary()
+                .label("按时间查询")
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.apply_query_mode(QueryPage::Time, cx);
+                    this.reload_courses(cx);
+                })),
+        )
+    }
+
+    fn time_chip(
+        &self,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut Self) + 'static,
+    ) -> impl IntoElement {
+        let label = label.into();
+        div()
+            .id(label.clone())
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(if active { PURPLE } else { LINE }))
+            .text_color(rgb(if active { BG } else { TEXT }))
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                change(this);
+                cx.notify();
+            }))
     }
 
     fn selected_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -949,20 +1292,72 @@ impl AppView {
         } else {
             for item in &self.selected {
                 let class_id = item.teaching_class_id.clone();
-                list = list.child(
-                    GroupBox::new()
-                        .fill()
-                        .title(item.course_name.clone())
-                        .child(
+                list =
+                    list.child(
+                        GroupBox::new().fill().child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(div().text_color(rgb(HINT)).child(item.teacher.clone()))
-                                .child(item.place.clone())
-                                .when(!item.volunteer.is_empty(), |this| {
-                                    this.child(Tag::info().child(item.volunteer.clone()))
-                                })
+                                .child(div().text_color(rgb(TEXT)).child(format!(
+                                    "[{}] {}",
+                                    item.course_number, item.course_name
+                                )))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .when(!item.course_index.is_empty(), |this| {
+                                            this.child(
+                                                Tag::secondary()
+                                                    .child(format!("课序号 {}", item.course_index)),
+                                            )
+                                        })
+                                        .when(!item.volunteer.is_empty(), |this| {
+                                            this.child(
+                                                Tag::info()
+                                                    .child(format!("第 {} 志愿", item.volunteer)),
+                                            )
+                                        })
+                                        .when(!item.category.is_empty(), |this| {
+                                            this.child(
+                                                Tag::info().outline().child(item.category.clone()),
+                                            )
+                                        })
+                                        .when(!item.nature.is_empty(), |this| {
+                                            this.child(
+                                                Tag::warning().outline().child(item.nature.clone()),
+                                            )
+                                        })
+                                        .when(!item.credit.is_empty(), |this| {
+                                            this.child(
+                                                Tag::secondary()
+                                                    .child(format!("学分 {}", item.credit)),
+                                            )
+                                        }),
+                                )
+                                .child(div().text_color(rgb(TEXT)).child(format!(
+                                    "{}  {}",
+                                    empty_dash(&item.teacher),
+                                    empty_dash(&item.department)
+                                )))
+                                .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.place)))
+                                .when(
+                                    !item.capacity.is_empty() || !item.first_volunteer.is_empty(),
+                                    |this| {
+                                        this.child(div().text_color(rgb(HINT)).child(format!(
+                                            "课容量 {}    第一志愿 {}",
+                                            empty_dash(&item.capacity),
+                                            empty_dash(&item.first_volunteer)
+                                        )))
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(HINT))
+                                        .child(format!("教学班编号 {}", empty_dash(&class_id))),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -1006,7 +1401,7 @@ impl AppView {
                                         }),
                                 ),
                         ),
-                );
+                    );
             }
         }
         list
@@ -1026,10 +1421,163 @@ impl AppView {
             list = list.child(empty_card("无落选课程"));
         } else {
             for item in &self.unsuccessful {
-                list = list.child(GroupBox::new().outline().child(item.clone()));
+                list = list.child(
+                    GroupBox::new().outline().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_color(rgb(TEXT)).child(
+                                if item.course_index.is_empty() {
+                                    item.course_name.clone()
+                                } else {
+                                    format!("{}  [{}]", item.course_name, item.course_index)
+                                },
+                            ))
+                            .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.teacher)))
+                            .when(!item.date.is_empty(), |this| {
+                                this.child(div().text_color(rgb(HINT)).child(item.date.clone()))
+                            })
+                            .when(!item.result.is_empty(), |this| {
+                                this.child(div().text_color(rgb(ORANGE)).child(item.result.clone()))
+                            })
+                            .when(!item.teaching_class_id.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_color(rgb(HINT))
+                                        .child(format!("教学班编号 {}", item.teaching_class_id)),
+                                )
+                            }),
+                    ),
+                );
             }
         }
         list
+    }
+
+    fn timetable_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_section = self
+            .timetable
+            .iter()
+            .map(|slot| slot.end_section)
+            .max()
+            .unwrap_or(12)
+            .max(12);
+        let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+        let mut weeks = div().flex().flex_wrap().gap_2().child(self.time_chip(
+            "全部周",
+            self.timetable_week == 0,
+            cx,
+            |this| this.timetable_week = 0,
+        ));
+        for week in 1..=18 {
+            weeks = weeks.child(self.time_chip(
+                format!("{week}周"),
+                self.timetable_week == week,
+                cx,
+                move |this| this.timetable_week = week,
+            ));
+        }
+        let mut grid = div().flex().gap_2().child(
+            div()
+                .w(px(56.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().h(px(28.)).child("节次"))
+                .children((1..=max_section).map(|section| {
+                    div()
+                        .h(px(54.))
+                        .text_color(rgb(HINT))
+                        .child(format!("{section}"))
+                })),
+        );
+        for (day_index, day) in days.iter().enumerate() {
+            let day_no = (day_index + 1) as u32;
+            let mut col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().h(px(28.)).text_color(rgb(TEXT)).child(*day));
+            let mut section = 1;
+            while section <= max_section {
+                if let Some((slot_index, slot)) = self.slot_at(day_no, section) {
+                    let span =
+                        (slot.end_section.max(slot.begin_section) - slot.begin_section + 1).max(1);
+                    let color = slot_color(slot_index);
+                    col = col.child(
+                        div()
+                            .id(SharedString::from(format!("slot-{slot_index}")))
+                            .h(px(54. * span as f32 + 4. * (span.saturating_sub(1)) as f32))
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(LINE))
+                            .border_l_2()
+                            .border_color(rgb(color))
+                            .cursor_pointer()
+                            .overflow_hidden()
+                            .child(div().text_color(rgb(TEXT)).child(slot.course_name.clone()))
+                            .child(
+                                div()
+                                    .text_color(rgb(HINT))
+                                    .child(empty_dash(&slot.place).to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_slot = Some(slot_index);
+                                cx.notify();
+                            })),
+                    );
+                    section += span;
+                } else {
+                    col = col.child(div().h(px(54.)).rounded_md().bg(rgb(0x21222c)));
+                    section += 1;
+                }
+            }
+            grid = grid.child(col);
+        }
+        let mut page = div()
+            .id("timetable-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p_5()
+            .gap_3()
+            .overflow_y_scroll()
+            .child(
+                div().text_color(rgb(HINT)).child(
+                    self.session
+                        .as_ref()
+                        .map(|session| session.student.term_label.clone())
+                        .unwrap_or_else(|| "课表".to_string()),
+                ),
+            )
+            .child(weeks)
+            .child(grid);
+        if let Some(index) = self.selected_slot {
+            if let Some(slot) = self.timetable.get(index) {
+                page = page.child(slot_detail(slot));
+            }
+        }
+        if !self.unarranged.is_empty() {
+            page = page.child(div().text_color(rgb(HINT)).child("未安排时间课程"));
+            for slot in &self.unarranged {
+                page = page.child(slot_detail(slot));
+            }
+        } else if self.timetable.is_empty() && !self.busy {
+            page = page.child(empty_card("暂无课表数据"));
+        }
+        page.child(div().text_color(rgb(HINT)).child(self.status.clone()))
+    }
+
+    fn slot_at(&self, day: u32, section: u32) -> Option<(usize, &TimetableSlot)> {
+        self.timetable.iter().enumerate().find(|(_, slot)| {
+            slot.day == day
+                && slot.begin_section == section
+                && slot_has_week(slot, self.timetable_week)
+        })
     }
 
     fn settings_page(&self) -> impl IntoElement {
@@ -1048,7 +1596,7 @@ impl AppView {
                         .gap_2()
                         .child("GUI 负责管理和手动操作, Daemon 负责后台任务")
                         .child(format!("凭据: {}", paths::cred_path().display()))
-                        .child(format!("数据库: {}", store::db_path().display()))
+                        .child(format!("缓存: {}", store::db_path().display()))
                         .child(store::note())
                         .child(kernel::note())
                         .child("Daemon 启停下一阶段再接"),
@@ -1090,6 +1638,15 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(self.filter_bar(cx))
+            .child(self.course_board_body(cx, operable))
+    }
+
+    fn course_board_body(&self, cx: &mut Context<Self>, operable: bool) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex()
@@ -1098,7 +1655,6 @@ impl AppView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .id("course-scroll")
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -1106,11 +1662,9 @@ impl AppView {
                             .flex_col()
                             .min_h_0()
                             .px_4()
-                            .gap_3()
                             .border_r_1()
                             .border_color(rgb(LINE))
-                            .overflow_y_scroll()
-                            .children(self.course_cards(cx)),
+                            .child(self.course_virtual_list(cx)),
                     )
                     .child(
                         div()
@@ -1211,23 +1765,37 @@ impl AppView {
             }))
     }
 
-    fn course_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut rows = Vec::new();
+    fn course_virtual_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.course_page.courses.is_empty() {
-            rows.push(
-                empty_card(if self.busy {
-                    "正在加载课程..."
-                } else {
-                    "没有数据"
-                })
-                .into_any_element(),
-            );
-            return rows;
+            return empty_card(if self.busy {
+                "正在加载课程..."
+            } else {
+                "没有数据"
+            })
+            .into_any_element();
         }
-        for (index, course) in self.course_page.courses.iter().enumerate() {
-            rows.push(self.course_card(index, course, cx).into_any_element());
-        }
-        rows
+        v_virtual_list(
+            cx.entity().clone(),
+            "course-vlist",
+            self.course_sizes.clone(),
+            |this, range, _, cx| {
+                if range.end + 1 >= this.course_page.courses.len() {
+                    this.load_more_courses(cx);
+                }
+                range
+                    .filter_map(|index| {
+                        this.course_page.courses.get(index).map(|course| {
+                            div()
+                                .pb_2()
+                                .child(this.course_card(index, course, cx))
+                                .into_any_element()
+                        })
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&self.course_scroll)
+        .into_any_element()
     }
 
     fn course_card(
@@ -1239,6 +1807,7 @@ impl AppView {
         let active = self.expanded == Some(index);
         div()
             .id(SharedString::from(format!("course-{index}")))
+            .w_full()
             .cursor_pointer()
             .rounded_lg()
             .when(active, |this| this.border_2().border_color(rgb(PURPLE)))
@@ -1603,6 +2172,107 @@ fn take_bracket(input: &str) -> Option<(&str, &str)> {
     let input = input.strip_prefix('[')?;
     let end = input.find(']')?;
     Some((&input[..end], &input[end + 1..]))
+}
+
+fn course_cache_key(student: &str, batch: &str, query: &CourseQuery) -> String {
+    format!(
+        "courses:{student}:{batch}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        query.kind.code(),
+        query.page,
+        query.keyword,
+        query.teacher,
+        query.week,
+        query.weekday,
+        query.section,
+        query.nature,
+        query.category
+    )
+}
+
+fn fill_slot_details(slots: &mut [TimetableSlot], selected: &[VolunteerItem]) {
+    for slot in slots {
+        if let Some(item) = selected
+            .iter()
+            .find(|item| item.teaching_class_id == slot.teaching_class_id)
+        {
+            if slot.teacher.is_empty() {
+                slot.teacher = item.teacher.clone();
+            }
+            if slot.place.is_empty() {
+                slot.place = item.place.clone();
+            }
+        }
+    }
+}
+
+fn slot_has_week(slot: &TimetableSlot, week: u32) -> bool {
+    if week == 0 {
+        return true;
+    }
+    let index = week.saturating_sub(1) as usize;
+    slot.week
+        .chars()
+        .nth(index)
+        .map(|flag| flag == '1')
+        .unwrap_or(true)
+}
+
+fn slot_color(index: usize) -> u32 {
+    const COLORS: [u32; 5] = [PURPLE, CYAN, GREEN, ORANGE, 0xff79c6];
+    COLORS[index % COLORS.len()]
+}
+
+fn slot_detail(slot: &TimetableSlot) -> impl IntoElement {
+    GroupBox::new().fill().child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(rgb(TEXT))
+                    .child(format!("[{}] {}", slot.course_number, slot.course_name)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(!slot.course_index.is_empty(), |this| {
+                        this.child(Tag::secondary().child(format!("课序号 {}", slot.course_index)))
+                    })
+                    .when(!slot.week_name.is_empty(), |this| {
+                        this.child(Tag::info().child(slot.week_name.clone()))
+                    })
+                    .when(slot.begin_section > 0, |this| {
+                        this.child(
+                            Tag::warning()
+                                .outline()
+                                .child(format!("{}-{}节", slot.begin_section, slot.end_section)),
+                        )
+                    }),
+            )
+            .child(div().text_color(rgb(TEXT)).child(format!(
+                "{}  {}",
+                empty_dash(&slot.teacher),
+                empty_dash(&slot.place)
+            )))
+            .when(!slot.start_time.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child(format!("{} - {}", slot.start_time, slot.end_time)),
+                )
+            })
+            .child(div().text_color(rgb(HINT)).child(format!(
+                "教学班编号 {}",
+                empty_dash(&slot.teaching_class_id)
+            ))),
+    )
+}
+
+fn empty_dash(value: &str) -> &str {
+    if value.trim().is_empty() { "-" } else { value }
 }
 
 fn empty_card(text: &'static str) -> impl IntoElement {

@@ -44,6 +44,13 @@ pub fn store_path() -> PathBuf {
     project_root().join("Res").join("helper.db")
 }
 
+pub fn cache_path() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("Cache.db")))
+        .unwrap_or_else(|| PathBuf::from("Cache.db"))
+}
+
 fn looks_like_root(path: &Path) -> bool {
     path.join("Res").join("cred.env").is_file()
         || path.join("Src").join("Cargo.toml").is_file()
