@@ -549,7 +549,7 @@ impl AppView {
             self.course_page
                 .courses
                 .iter()
-                .map(|_| size(px(360.), px(148.)))
+                .map(|_| size(px(360.), px(176.)))
                 .collect(),
         );
     }
@@ -557,17 +557,26 @@ impl AppView {
     fn apply_query_mode(&mut self, page: QueryPage, cx: &mut Context<Self>) {
         self.query.keyword.clear();
         self.query.teacher.clear();
-        self.query.weekday.clear();
-        self.query.section.clear();
         match page {
             QueryPage::Name => {
+                self.query.weekday.clear();
+                self.query.section.clear();
+                self.query.week = 0;
                 self.query.keyword = self.query_name.read(cx).value().to_string();
             }
             QueryPage::Teacher => {
+                self.query.weekday.clear();
+                self.query.section.clear();
+                self.query.week = 0;
                 self.query.teacher = self.query_teacher.read(cx).value().to_string();
             }
             QueryPage::Time => {}
         }
+    }
+
+    fn run_time_query(&mut self, cx: &mut Context<Self>) {
+        self.apply_query_mode(QueryPage::Time, cx);
+        self.reload_courses(cx);
     }
 
     fn load_timetable(&mut self, cx: &mut Context<Self>) {
@@ -1196,24 +1205,50 @@ impl AppView {
             .as_ref()
             .map(|session| session.student.term_label.clone())
             .unwrap_or_else(|| "当前学期".to_string());
-        let mut row = div()
+        let summary = time_summary(&self.query);
+        let mut weeks = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(Tag::info().child(term));
-        row = row.child(self.time_chip("全部周", self.query.week == 0, cx, |this| {
-            this.query.week = 0;
-        }));
+            .child(self.time_chip(
+                "time-week-all",
+                "全部",
+                self.query.week == 0,
+                cx,
+                |this, cx| {
+                    this.query.week = 0;
+                    this.run_time_query(cx);
+                },
+            ));
         for week in 1..=18 {
-            row = row.child(self.time_chip(
-                format!("{week}周"),
+            weeks = weeks.child(self.time_chip(
+                SharedString::from(format!("time-week-{week}")),
+                format!("{week}"),
                 self.query.week == week,
                 cx,
-                move |this| this.query.week = week,
+                move |this, cx| {
+                    this.query.week = week;
+                    this.run_time_query(cx);
+                },
             ));
         }
-        for day in [
+        let mut days = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.time_chip(
+                "time-day-all",
+                "全部",
+                self.query.weekday.is_empty(),
+                cx,
+                |this, cx| {
+                    this.query.weekday.clear();
+                    this.run_time_query(cx);
+                },
+            ));
+        for (index, day) in [
             "星期一",
             "星期二",
             "星期三",
@@ -1221,49 +1256,89 @@ impl AppView {
             "星期五",
             "星期六",
             "星期日",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let selected = self.query.weekday == day;
-            row = row.child(self.time_chip(day, selected, cx, move |this| {
-                this.query.weekday = if this.query.weekday == day {
-                    String::new()
-                } else {
-                    day.to_string()
-                };
-            }));
+            days = days.child(self.time_chip(
+                SharedString::from(format!("time-day-{index}")),
+                day,
+                selected,
+                cx,
+                move |this, cx| {
+                    this.query.weekday = if this.query.weekday == day {
+                        String::new()
+                    } else {
+                        day.to_string()
+                    };
+                    this.run_time_query(cx);
+                },
+            ));
         }
+        let mut sections = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.time_chip(
+                "time-section-all",
+                "全部",
+                self.query.section.is_empty(),
+                cx,
+                |this, cx| {
+                    this.query.section.clear();
+                    this.run_time_query(cx);
+                },
+            ));
         for section in 1..=12 {
-            let label = format!("{section}节");
-            let selected = self.query.section == label;
-            row = row.child(self.time_chip(label.clone(), selected, cx, move |this| {
-                this.query.section = if this.query.section == label {
-                    String::new()
-                } else {
-                    label.clone()
-                };
-            }));
+            let value = section.to_string();
+            let selected = self.query.section == value;
+            sections = sections.child(self.time_chip(
+                SharedString::from(format!("time-section-{section}")),
+                format!("{section}"),
+                selected,
+                cx,
+                move |this, cx| {
+                    this.query.section = if this.query.section == value {
+                        String::new()
+                    } else {
+                        value.clone()
+                    };
+                    this.run_time_query(cx);
+                },
+            ));
         }
-        row.child(
-            Button::new("query-time")
-                .primary()
-                .label("按时间查询")
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.apply_query_mode(QueryPage::Time, cx);
-                    this.reload_courses(cx);
-                })),
-        )
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Tag::info().child(term))
+                    .child(div().text_color(rgb(HINT)).child(summary)),
+            )
+            .child(filter_row("上课周", weeks))
+            .child(filter_row("星期", days))
+            .child(filter_row("节次", sections))
     }
 
     fn time_chip(
         &self,
+        id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         active: bool,
         cx: &mut Context<Self>,
-        change: impl Fn(&mut Self) + 'static,
+        change: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        let id = id.into();
         let label = label.into();
         div()
-            .id(label.clone())
+            .id(id)
             .px_2()
             .py_1()
             .rounded_md()
@@ -1272,8 +1347,7 @@ impl AppView {
             .cursor_pointer()
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                change(this);
-                cx.notify();
+                change(this, cx);
             }))
     }
 
@@ -1465,17 +1539,25 @@ impl AppView {
             .max(12);
         let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
         let mut weeks = div().flex().flex_wrap().gap_2().child(self.time_chip(
+            "table-week-all",
             "全部周",
             self.timetable_week == 0,
             cx,
-            |this| this.timetable_week = 0,
+            |this, cx| {
+                this.timetable_week = 0;
+                cx.notify();
+            },
         ));
         for week in 1..=18 {
             weeks = weeks.child(self.time_chip(
+                SharedString::from(format!("table-week-{week}")),
                 format!("{week}周"),
                 self.timetable_week == week,
                 cx,
-                move |this| this.timetable_week = week,
+                move |this, cx| {
+                    this.timetable_week = week;
+                    cx.notify();
+                },
             ));
         }
         let mut grid = div().flex().gap_2().child(
@@ -1855,7 +1937,15 @@ impl AppView {
                                 .when(course.selected, |this| {
                                     this.child(Tag::success().child("已选"))
                                 }),
-                        ),
+                        )
+                        .when(!course.classes.is_empty(), |this| {
+                            let class = &course.classes[0];
+                            this.child(div().text_color(rgb(TEXT)).child(format!(
+                                "{}  {}",
+                                empty_dash(&class.teacher),
+                                empty_dash(&class.place)
+                            )))
+                        }),
                 ),
             )
     }
@@ -2265,6 +2355,34 @@ fn slot_detail(slot: &TimetableSlot) -> impl IntoElement {
                 empty_dash(&slot.teaching_class_id)
             ))),
     )
+}
+
+fn filter_row(label: &'static str, chips: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .child(div().w(px(56.)).pt_1().text_color(rgb(HINT)).child(label))
+        .child(div().flex_1().min_w_0().child(chips))
+}
+
+fn time_summary(query: &CourseQuery) -> String {
+    let week = if query.week == 0 {
+        "全部周".to_string()
+    } else {
+        format!("第{}周", query.week)
+    };
+    let day = if query.weekday.is_empty() {
+        "全部星期".to_string()
+    } else {
+        query.weekday.clone()
+    };
+    let section = if query.section.is_empty() {
+        "全部节次".to_string()
+    } else {
+        format!("第{}节", query.section)
+    };
+    format!("{week}  {day}  {section}")
 }
 
 fn empty_dash(value: &str) -> String {

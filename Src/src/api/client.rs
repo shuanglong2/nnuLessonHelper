@@ -764,7 +764,6 @@ fn query_content(query: &CourseQuery) -> String {
         query.keyword.trim(),
         query.teacher.trim(),
         query.weekday.trim(),
-        query.section.trim(),
     ] {
         if !text.is_empty() {
             parts.push(text.replace('\\', "\\\\").replace('"', "\\\""));
@@ -784,16 +783,50 @@ pub fn course_matches(course: &Course, query: &CourseQuery) -> bool {
             return false;
         }
     }
-    if query.week > 0 {
-        let week_ok = course
+    if query.week > 0
+        && !course
             .classes
             .iter()
-            .any(|class| place_has_week(&class.place, query.week));
-        if !week_ok {
-            return false;
-        }
+            .any(|class| place_has_week(&class.place, query.week))
+    {
+        return false;
+    }
+    if !query.weekday.is_empty()
+        && !course
+            .classes
+            .iter()
+            .any(|class| class.place.contains(&query.weekday))
+    {
+        return false;
+    }
+    if !query.section.is_empty()
+        && !course
+            .classes
+            .iter()
+            .any(|class| place_has_section(&class.place, &query.section))
+    {
+        return false;
     }
     true
+}
+
+fn place_has_section(place: &str, section: &str) -> bool {
+    let Ok(want) = section.trim_end_matches('节').parse::<u32>() else {
+        return place.contains(section);
+    };
+    for part in place.split_whitespace() {
+        let digits = part.trim_start_matches('第').trim_end_matches('节');
+        if let Some((start, end)) = digits.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) {
+                if want >= start && want <= end {
+                    return true;
+                }
+            }
+        } else if digits.parse::<u32>().ok() == Some(want) {
+            return true;
+        }
+    }
+    false
 }
 
 fn place_has_week(place: &str, week: u32) -> bool {
