@@ -31,7 +31,7 @@ use crate::watch;
 const BG: u32 = 0x282a36;
 const LINE: u32 = 0x44475a;
 const TEXT: u32 = 0xf8f8f2;
-const MUTED: u32 = 0x6272a4;
+const HINT: u32 = 0x8be9fd;
 const PURPLE: u32 = 0xbd93f9;
 const CYAN: u32 = 0x8be9fd;
 const GREEN: u32 = 0x50fa7b;
@@ -401,7 +401,11 @@ impl AppView {
                         this.course_page = courses;
                         this.selected = selected;
                         this.latency_ms = Some(latency);
-                        this.expanded = None;
+                        this.expanded = if this.course_page.courses.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        };
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -575,7 +579,7 @@ impl AppView {
                                         ),
                                 ),
                         )
-                        .child(div().text_color(rgb(MUTED)).child(self.status.clone())),
+                        .child(div().text_color(rgb(HINT)).child(self.status.clone())),
                 ),
             )
     }
@@ -772,7 +776,7 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_color(rgb(MUTED)).child(student))
+                        .child(div().text_color(rgb(HINT)).child(student))
                         .child(
                             Button::new("logout")
                                 .ghost()
@@ -875,7 +879,7 @@ impl AppView {
                                     Tag::warning().child("不可选")
                                 }),
                         )
-                        .child(div().text_color(rgb(MUTED)).child(phase.hint()))
+                        .child(div().text_color(rgb(HINT)).child(phase.hint()))
                         .child(format!(
                             "{}  {}",
                             phase.selected_label(),
@@ -890,14 +894,14 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(HINT))
                     .child(kernel::note())
                     .child(rush::note())
                     .child(watch::note())
                     .child(store::note()),
             ),
         )
-        .child(div().text_color(rgb(MUTED)).child(self.status.clone()))
+        .child(div().text_color(rgb(HINT)).child(self.status.clone()))
     }
 
     fn query_page(&self, page: QueryPage, cx: &mut Context<Self>) -> impl IntoElement {
@@ -910,7 +914,7 @@ impl AppView {
                 div()
                     .px_5()
                     .pt_4()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(HINT))
                     .child(page.placeholder()),
             )
             .child(self.course_board(cx, false))
@@ -940,7 +944,7 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(div().text_color(rgb(MUTED)).child(item.teacher.clone()))
+                                .child(div().text_color(rgb(HINT)).child(item.teacher.clone()))
                                 .child(item.place.clone())
                                 .when(!item.volunteer.is_empty(), |this| {
                                     this.child(Tag::info().child(item.volunteer.clone()))
@@ -1060,7 +1064,7 @@ impl AppView {
                             .flex_col()
                             .gap_2()
                             .child(note)
-                            .child(div().text_color(rgb(MUTED)).child("这一页先留着占位")),
+                            .child(div().text_color(rgb(HINT)).child("这一页先留着占位")),
                     ),
             )
     }
@@ -1077,15 +1081,38 @@ impl AppView {
             .child(self.filter_bar(cx))
             .child(
                 div()
-                    .id("course-scroll")
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .px_5()
-                    .gap_3()
-                    .overflow_y_scroll()
-                    .children(self.course_cards(cx, operable)),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("course-scroll")
+                            .w(px(420.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .px_4()
+                            .gap_3()
+                            .border_r_1()
+                            .border_color(rgb(LINE))
+                            .overflow_y_scroll()
+                            .children(self.course_cards(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("class-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .h_full()
+                            .px_4()
+                            .gap_3()
+                            .overflow_y_scroll()
+                            .child(self.class_panel(cx, operable)),
+                    ),
             )
             .child(
                 div()
@@ -1094,7 +1121,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_color(rgb(MUTED)).child(self.status.clone()))
+                    .child(div().text_color(rgb(HINT)).child(self.status.clone()))
                     .child(
                         Pagination::new("course-pages")
                             .current_page(current)
@@ -1185,7 +1212,7 @@ impl AppView {
             }))
     }
 
-    fn course_cards(&self, cx: &mut Context<Self>, operable: bool) -> Vec<AnyElement> {
+    fn course_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         if self.course_page.courses.is_empty() {
             rows.push(
@@ -1199,10 +1226,7 @@ impl AppView {
             return rows;
         }
         for (index, course) in self.course_page.courses.iter().enumerate() {
-            rows.push(
-                self.course_card(index, course, cx, operable)
-                    .into_any_element(),
-            );
+            rows.push(self.course_card(index, course, cx).into_any_element());
         }
         rows
     }
@@ -1212,14 +1236,58 @@ impl AppView {
         index: usize,
         course: &Course,
         cx: &mut Context<Self>,
-        operable: bool,
     ) -> impl IntoElement {
-        let expanded = self.expanded == Some(index);
-        let mut card = GroupBox::new()
+        let active = self.expanded == Some(index);
+        div()
             .id(SharedString::from(format!("course-{index}")))
-            .fill()
-            .title(course.name.clone())
+            .cursor_pointer()
+            .rounded_lg()
+            .when(active, |this| this.border_2().border_color(rgb(PURPLE)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.expanded = Some(index);
+                cx.notify();
+            }))
             .child(
+                GroupBox::new().fill().title(course.name.clone()).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(Tag::secondary().child(course.number.clone()))
+                                .when(!course.category.is_empty(), |this| {
+                                    this.child(Tag::info().outline().child(course.category.clone()))
+                                })
+                                .when(!course.nature.is_empty(), |this| {
+                                    this.child(
+                                        Tag::warning().outline().child(course.nature.clone()),
+                                    )
+                                })
+                                .when(course.selected, |this| {
+                                    this.child(Tag::success().child("已选"))
+                                }),
+                        )
+                        .child(div().text_color(rgb(TEXT)).child(format!(
+                            "{}    班级 {}    学分 {}",
+                            course.department, course.class_count, course.credit
+                        ))),
+                ),
+            )
+    }
+
+    fn class_panel(&self, cx: &mut Context<Self>, operable: bool) -> impl IntoElement {
+        let Some(index) = self.expanded else {
+            return empty_card("请选择左侧课程").into_any_element();
+        };
+        let Some(course) = self.course_page.courses.get(index) else {
+            return empty_card("请选择左侧课程").into_any_element();
+        };
+        let mut panel = div().flex().flex_col().gap_3().child(
+            GroupBox::new().fill().title(course.name.clone()).child(
                 div()
                     .flex()
                     .flex_col()
@@ -1230,45 +1298,40 @@ impl AppView {
                             .flex_wrap()
                             .gap_2()
                             .child(Tag::secondary().child(course.number.clone()))
-                            .when(!course.category.is_empty(), |this| {
-                                this.child(Tag::info().outline().child(course.category.clone()))
+                            .when(!course.department.is_empty(), |this| {
+                                this.child(Tag::info().child(course.department.clone()))
                             })
-                            .when(!course.nature.is_empty(), |this| {
-                                this.child(Tag::warning().outline().child(course.nature.clone()))
-                            })
-                            .when(course.selected, |this| {
-                                this.child(Tag::success().child("已选"))
-                            }),
+                            .child(
+                                Tag::warning()
+                                    .outline()
+                                    .child(format!("学分 {}", course.credit)),
+                            ),
                     )
-                    .child(div().text_color(rgb(MUTED)).child(format!(
-                        "{}    班级 {}    学分 {}",
-                        course.department, course.class_count, course.credit
-                    )))
+                    .when(
+                        !course.category.is_empty() || !course.nature.is_empty(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{}  {}", course.category, course.nature)),
+                            )
+                        },
+                    )
                     .child(
-                        Button::new(SharedString::from(format!("expand-{index}")))
-                            .ghost()
-                            .small()
-                            .label(if expanded {
-                                "收起教学班"
-                            } else {
-                                "展开教学班"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.expanded = if this.expanded == Some(index) {
-                                    None
-                                } else {
-                                    Some(index)
-                                };
-                                cx.notify();
-                            })),
+                        div()
+                            .text_color(rgb(HINT))
+                            .child(format!("共 {} 个教学班", course.classes.len())),
                     ),
-            );
-        if expanded {
+            ),
+        );
+        if course.classes.is_empty() {
+            panel = panel.child(empty_card("这门课没有教学班"));
+        } else {
             for class in &course.classes {
-                card = card.child(self.class_card(class, cx, operable));
+                panel = panel.child(self.class_card(class, cx, operable));
             }
         }
-        card
+        panel.into_any_element()
     }
 
     fn class_card(
@@ -1281,82 +1344,114 @@ impl AppView {
         let title = format!("{} {}", class.course_name, class.teacher);
         let chosen = class.chosen;
         let phase = self.phase();
-        GroupBox::new().outline().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(format!(
-                    "{}[{}]  {}",
-                    class.course_number, class.course_index, class.teacher
-                ))
-                .child(div().text_color(rgb(MUTED)).child(class.place.clone()))
-                .child(div().text_color(rgb(MUTED)).child(format!(
-                    "课容量 {}    第一志愿 {}    已选中 {}",
-                    empty_zero(&class.capacity),
-                    empty_zero(&class.first_volunteer),
-                    empty_zero(&class.selected_count)
-                )))
-                .when(class.conflict, |this| {
-                    this.child(
+        GroupBox::new()
+            .outline()
+            .title(format!("{}  {}", class.teacher, class.course_index))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_color(rgb(TEXT)).child(class.place.clone()))
+                    .child(
                         div()
-                            .text_color(rgb(RED))
-                            .child(format!("冲突  {}", class.conflict_desc)),
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Tag::secondary()
+                                    .child(format!("课容量 {}", empty_zero(&class.capacity))),
+                            )
+                            .child(
+                                Tag::info().outline().child(format!(
+                                    "第一志愿 {}",
+                                    empty_zero(&class.first_volunteer)
+                                )),
+                            )
+                            .child(
+                                Tag::success()
+                                    .outline()
+                                    .child(format!("已选中 {}", empty_zero(&class.selected_count))),
+                            )
+                            .when(chosen, |this| this.child(Tag::primary().child("已选")))
+                            .when(!class.volunteer.is_empty(), |this| {
+                                this.child(
+                                    Tag::warning().child(format!("志愿 {}", class.volunteer)),
+                                )
+                            }),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new(SharedString::from(format!("copy-{}", class.id)))
-                                .ghost()
-                                .small()
-                                .label("复制编号")
-                                .on_click(cx.listener({
-                                    let class_id = class_id.clone();
-                                    move |this, _, _, cx| this.copy_text(class_id.clone(), cx)
-                                })),
+                    .when(!class.credit.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_color(rgb(HINT))
+                                .child(format!("学分 {}", class.credit)),
                         )
-                        .when(operable && !chosen, |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!("add-{}", class.id)))
-                                    .primary()
-                                    .label(phase.choose_label())
-                                    .disabled(self.busy || !class.can_operate)
+                    })
+                    .child(
+                        div()
+                            .text_color(rgb(HINT))
+                            .child(format!("教学班编号 {}", class.id)),
+                    )
+                    .when(class.conflict, |this| {
+                        this.child(
+                            div()
+                                .text_color(rgb(RED))
+                                .child(format!("冲突  {}", class.conflict_desc)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new(SharedString::from(format!("copy-{}", class.id)))
+                                    .ghost()
+                                    .small()
+                                    .label("复制编号")
                                     .on_click(cx.listener({
                                         let class_id = class_id.clone();
-                                        let title = title.clone();
-                                        move |this, _, _, cx| {
-                                            this.confirm = Some(ConfirmAction::Add {
-                                                class_id: class_id.clone(),
-                                                title: title.clone(),
-                                            });
-                                            cx.notify();
-                                        }
+                                        move |this, _, _, cx| this.copy_text(class_id.clone(), cx)
                                     })),
                             )
-                        })
-                        .when(operable && chosen, |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!("del-{}", class.id)))
-                                    .label(phase.drop_label())
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener({
-                                        let class_id = class_id.clone();
-                                        let title = title.clone();
-                                        move |this, _, _, cx| {
-                                            this.confirm = Some(ConfirmAction::Delete {
-                                                class_id: class_id.clone(),
-                                                title: title.clone(),
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        }),
-                ),
-        )
+                            .when(operable && !chosen, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("add-{}", class.id)))
+                                        .primary()
+                                        .label(phase.choose_label())
+                                        .disabled(self.busy || !class.can_operate)
+                                        .on_click(cx.listener({
+                                            let class_id = class_id.clone();
+                                            let title = title.clone();
+                                            move |this, _, _, cx| {
+                                                this.confirm = Some(ConfirmAction::Add {
+                                                    class_id: class_id.clone(),
+                                                    title: title.clone(),
+                                                });
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(operable && chosen, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("del-{}", class.id)))
+                                        .label(phase.drop_label())
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener({
+                                            let class_id = class_id.clone();
+                                            let title = title.clone();
+                                            move |this, _, _, cx| {
+                                                this.confirm = Some(ConfirmAction::Delete {
+                                                    class_id: class_id.clone(),
+                                                    title: title.clone(),
+                                                });
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn confirm_bar(&self, action: ConfirmAction, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1414,7 +1509,7 @@ pub fn run() {
         init(cx);
         theme::apply_dracula(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1380.), px(880.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1480.), px(900.)), cx)),
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
@@ -1430,7 +1525,7 @@ fn metric_card(label: &'static str, value: &str, color: u32) -> impl IntoElement
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_color(rgb(MUTED)).child(label))
+            .child(div().text_color(rgb(HINT)).child(label))
             .child(
                 div()
                     .text_xl()
@@ -1443,7 +1538,7 @@ fn metric_card(label: &'static str, value: &str, color: u32) -> impl IntoElement
 fn empty_card(text: &'static str) -> impl IntoElement {
     GroupBox::new()
         .outline()
-        .child(div().text_color(rgb(MUTED)).child(text))
+        .child(div().text_color(rgb(HINT)).child(text))
 }
 
 fn clock_label() -> String {

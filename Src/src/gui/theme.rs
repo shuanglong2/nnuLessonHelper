@@ -23,7 +23,7 @@ const DRACULA: &str = r##"
         "accent.background": "#44475a",
         "accent.foreground": "#f8f8f2",
         "muted.background": "#44475a66",
-        "muted.foreground": "#6272a4",
+        "muted.foreground": "#f8f8f2",
         "panel.background": "#21222c",
         "popover.background": "#282a36",
         "popover.foreground": "#f8f8f2",
