@@ -102,7 +102,7 @@ impl CourseKind {
     }
 
     pub fn enabled(self) -> bool {
-        !matches!(self, CourseKind::Sport | CourseKind::Minor)
+        true
     }
 
     pub fn class_rows(self) -> bool {
@@ -599,6 +599,20 @@ impl School {
             }
         }
         Err("请求超时, 请稍后再试".to_string())
+    }
+
+    pub fn online_users(&self) -> Result<String, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/publicinfo/onlineUsers.do?timestamp={}",
+            now_ms()
+        );
+        let value = self.get_json(&url, None)?;
+        let count = first_text(&value, &["data", "onlineUsers", "count", "num"]);
+        if count.is_empty() {
+            Ok("--".to_string())
+        } else {
+            Ok(count)
+        }
     }
 
     pub fn logout(&self, token: &str) -> Result<(), String> {
