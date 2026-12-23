@@ -1,5 +1,4 @@
 use std::fs;
-use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -10,8 +9,7 @@ use gpui_kit::component::sidebar::{
 };
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable as _, TitleBar, VirtualListScrollHandle,
-    label::Label, v_virtual_list,
+    ActiveTheme, Disableable, IconName, Sizable as _, TitleBar, label::Label,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -58,8 +56,7 @@ struct AppView {
     kind: CourseKind,
     query: CourseQuery,
     course_page: CoursePage,
-    course_sizes: Rc<Vec<Size<Pixels>>>,
-    course_scroll: VirtualListScrollHandle,
+    course_scroll: ScrollHandle,
     expanded: Option<usize>,
     selected: Vec<VolunteerItem>,
     unsuccessful: Vec<UnsuccessfulItem>,
@@ -242,8 +239,7 @@ impl AppView {
                 page: 0,
                 courses: Vec::new(),
             },
-            course_sizes: Rc::new(Vec::new()),
-            course_scroll: VirtualListScrollHandle::new(),
+            course_scroll: ScrollHandle::new(),
             expanded: None,
             selected: Vec::new(),
             unsuccessful: Vec::new(),
@@ -416,7 +412,6 @@ impl AppView {
             course_cache_key(&session.student.number, &session.student.batch_code, &query);
         if let Some(cached) = store::get_json::<CoursePage>(&cache_key) {
             self.course_page = cached;
-            self.refresh_course_sizes();
             self.status = format!(
                 "{}  共 {} 门  已用缓存",
                 self.kind.label(),
@@ -464,7 +459,6 @@ impl AppView {
                         this.status =
                             format!("{}  共 {} 门", this.kind.label(), courses.total).into();
                         this.course_page = courses;
-                        this.refresh_course_sizes();
                         this.selected = selected;
                         this.latency_ms = Some(latency);
                         this.expanded = keep
@@ -528,7 +522,6 @@ impl AppView {
                     this.course_page.page = page.page;
                     this.course_page.total = page.total;
                     this.course_page.courses.extend(page.courses);
-                    this.refresh_course_sizes();
                     this.status = format!(
                         "{}  已显示 {} / {}",
                         this.kind.label(),
@@ -536,6 +529,11 @@ impl AppView {
                         this.course_page.total
                     )
                     .into();
+                    if this.course_page.courses.len() < 8
+                        && ((this.course_page.page + 1) * 10) < this.course_page.total
+                    {
+                        this.load_more_courses(cx);
+                    }
                 }
                 cx.notify();
             })
@@ -544,14 +542,11 @@ impl AppView {
         .detach();
     }
 
-    fn refresh_course_sizes(&mut self) {
-        self.course_sizes = Rc::new(
-            self.course_page
-                .courses
-                .iter()
-                .map(|_| size(px(360.), px(176.)))
-                .collect(),
-        );
+    fn load_more_if_near_bottom(&mut self, cx: &mut Context<Self>) {
+        let remain = self.course_scroll.max_offset().y + self.course_scroll.offset().y;
+        if remain <= px(240.) {
+            self.load_more_courses(cx);
+        }
     }
 
     fn apply_query_mode(&mut self, page: QueryPage, cx: &mut Context<Self>) {
@@ -1742,7 +1737,7 @@ impl AppView {
                             .px_4()
                             .border_r_1()
                             .border_color(rgb(LINE))
-                            .child(self.course_virtual_list(cx)),
+                            .child(self.course_list(cx)),
                     )
                     .child(
                         div()
@@ -1754,7 +1749,7 @@ impl AppView {
                             .min_h_0()
                             .h_full()
                             .px_4()
-                            .gap_3()
+                            .gap_1()
                             .overflow_y_scroll()
                             .child(self.class_panel(cx, operable)),
                     ),
@@ -1843,7 +1838,7 @@ impl AppView {
             }))
     }
 
-    fn course_virtual_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn course_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.course_page.courses.is_empty() {
             return empty_card(if self.busy {
                 "正在加载课程..."
@@ -1852,28 +1847,22 @@ impl AppView {
             })
             .into_any_element();
         }
-        v_virtual_list(
-            cx.entity().clone(),
-            "course-vlist",
-            self.course_sizes.clone(),
-            |this, range, _, cx| {
-                if range.end + 1 >= this.course_page.courses.len() {
-                    this.load_more_courses(cx);
-                }
-                range
-                    .filter_map(|index| {
-                        this.course_page.courses.get(index).map(|course| {
-                            div()
-                                .pb_2()
-                                .child(this.course_card(index, course, cx))
-                                .into_any_element()
-                        })
-                    })
-                    .collect()
-            },
-        )
-        .track_scroll(&self.course_scroll)
-        .into_any_element()
+        let mut list = div()
+            .id("course-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.course_scroll)
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+                this.load_more_if_near_bottom(cx);
+            }));
+        for index in 0..self.course_page.courses.len() {
+            let course = self.course_page.courses[index].clone();
+            list = list.child(self.course_card(index, &course, cx));
+        }
+        list.into_any_element()
     }
 
     fn course_card(
@@ -1894,59 +1883,66 @@ impl AppView {
                 cx.notify();
             }))
             .child(
-                GroupBox::new().fill().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_color(rgb(TEXT))
-                                .child(format!("[{}] {}", course.number, course.name)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .when(!course.category.is_empty(), |this| {
-                                    this.child(Tag::info().outline().child(course.category.clone()))
-                                })
-                                .when(!course.nature.is_empty(), |this| {
-                                    this.child(
-                                        Tag::warning().outline().child(course.nature.clone()),
-                                    )
-                                })
-                                .when(!course.department.is_empty(), |this| {
-                                    this.child(Tag::secondary().child(course.department.clone()))
-                                })
-                                .when(!course.credit.is_empty(), |this| {
-                                    this.child(
-                                        Tag::secondary()
-                                            .outline()
-                                            .child(format!("学分 {}", course.credit)),
-                                    )
-                                })
-                                .when(!course.class_count.is_empty(), |this| {
-                                    this.child(
-                                        Tag::secondary()
-                                            .outline()
-                                            .child(format!("班级 {}", course.class_count)),
-                                    )
-                                })
-                                .when(course.selected, |this| {
-                                    this.child(Tag::success().child("已选"))
-                                }),
-                        )
-                        .when(!course.classes.is_empty(), |this| {
-                            let class = &course.classes[0];
-                            this.child(div().text_color(rgb(TEXT)).child(format!(
-                                "{}  {}",
-                                empty_dash(&class.teacher),
-                                empty_dash(&class.place)
-                            )))
-                        }),
-                ),
+                GroupBox::new()
+                    .fill()
+                    .content_style(StyleRefinement::default().px_3().py_2())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("[{}] {}", course.number, course.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when(!course.category.is_empty(), |this| {
+                                        this.child(
+                                            Tag::info().outline().child(course.category.clone()),
+                                        )
+                                    })
+                                    .when(!course.nature.is_empty(), |this| {
+                                        this.child(
+                                            Tag::warning().outline().child(course.nature.clone()),
+                                        )
+                                    })
+                                    .when(!course.department.is_empty(), |this| {
+                                        this.child(
+                                            Tag::secondary().child(course.department.clone()),
+                                        )
+                                    })
+                                    .when(!course.credit.is_empty(), |this| {
+                                        this.child(
+                                            Tag::secondary()
+                                                .outline()
+                                                .child(format!("学分 {}", course.credit)),
+                                        )
+                                    })
+                                    .when(!course.class_count.is_empty(), |this| {
+                                        this.child(
+                                            Tag::secondary()
+                                                .outline()
+                                                .child(format!("班级 {}", course.class_count)),
+                                        )
+                                    })
+                                    .when(course.selected, |this| {
+                                        this.child(Tag::success().child("已选"))
+                                    }),
+                            )
+                            .when(!course.classes.is_empty(), |this| {
+                                let class = &course.classes[0];
+                                this.child(div().text_color(rgb(TEXT)).child(format!(
+                                    "{}  {}",
+                                    empty_dash(&class.teacher),
+                                    empty_dash(&class.place)
+                                )))
+                            }),
+                    ),
             )
     }
 
@@ -1957,43 +1953,47 @@ impl AppView {
         let Some(course) = self.course_page.courses.get(index) else {
             return empty_card("请选择左侧课程").into_any_element();
         };
-        let mut panel = div().flex().flex_col().gap_3().child(
-            GroupBox::new().fill().title(course.name.clone()).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(Tag::secondary().child(course.number.clone()))
-                            .when(!course.department.is_empty(), |this| {
-                                this.child(Tag::info().child(course.department.clone()))
-                            })
-                            .child(
-                                Tag::warning()
-                                    .outline()
-                                    .child(format!("学分 {}", course.credit)),
-                            ),
-                    )
-                    .when(
-                        !course.category.is_empty() || !course.nature.is_empty(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .text_color(rgb(TEXT))
-                                    .child(format!("{}  {}", course.category, course.nature)),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(HINT))
-                            .child(format!("共 {} 个教学班", course.classes.len())),
-                    ),
-            ),
+        let mut panel = div().flex().flex_col().gap(px(6.)).child(
+            GroupBox::new()
+                .fill()
+                .content_style(StyleRefinement::default().px_3().py_2())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_color(rgb(TEXT)).child(course.name.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(Tag::secondary().child(course.number.clone()))
+                                .when(!course.department.is_empty(), |this| {
+                                    this.child(Tag::info().child(course.department.clone()))
+                                })
+                                .child(
+                                    Tag::warning()
+                                        .outline()
+                                        .child(format!("学分 {}", course.credit)),
+                                ),
+                        )
+                        .when(
+                            !course.category.is_empty() || !course.nature.is_empty(),
+                            |this| {
+                                this.child(
+                                    div()
+                                        .text_color(rgb(TEXT))
+                                        .child(format!("{}  {}", course.category, course.nature)),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(HINT))
+                                .child(format!("共 {} 个教学班", course.classes.len())),
+                        ),
+                ),
         );
         if course.classes.is_empty() {
             panel = panel.child(empty_card("这门课没有教学班"));
@@ -2017,12 +2017,17 @@ impl AppView {
         let phase = self.phase();
         GroupBox::new()
             .outline()
-            .title(format!("{}  {}", class.teacher, class.course_index))
+            .content_style(StyleRefinement::default().px_3().py_2())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1()
+                    .child(div().text_color(rgb(TEXT)).child(format!(
+                        "{}  {}",
+                        empty_dash(&class.teacher),
+                        empty_dash(&class.course_index)
+                    )))
                     .child(div().text_color(rgb(TEXT)).child(class.place.clone()))
                     .child(
                         div()
