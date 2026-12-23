@@ -242,7 +242,9 @@ impl School {
             let captcha = self.captcha()?;
             match self.submit(username, password, &captcha) {
                 Ok(session) => return Ok(session),
-                Err(err) if err == "验证码不正确" => {
+                Err(err)
+                    if err == "验证码不正确" || err.contains("登录响应无法解析") =>
+                {
                     last = err;
                     continue;
                 }

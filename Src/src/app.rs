@@ -415,6 +415,8 @@ impl AppView {
                 div()
                     .flex()
                     .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
                     .child(self.main_panel(cx))
                     .child(self.sidebar_panel(cx)),
             )
@@ -475,6 +477,8 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
             .bg(rgb(WHITE))
             .child(self.filter_bar(student.as_ref(), cx))
             .child(self.table_head())
@@ -484,6 +488,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h(px(0.))
                     .children(self.course_rows(cx))
                     .overflow_y_scrollbar(),
             )
@@ -832,24 +837,24 @@ impl AppView {
         let count = self.volunteers.len();
         div()
             .w(px(if self.sidebar == Sidebar::None {
-                56.
+                72.
             } else {
-                320.
+                336.
             }))
             .bg(rgb(0x2f3540))
             .text_color(rgb(WHITE))
             .flex()
             .child(
                 div()
-                    .w(px(56.))
+                    .w(px(72.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_3()
                     .py_3()
-                    .child(self.side_icon("info", "我的信息", Sidebar::Info, cx))
-                    .child(self.side_icon("table", "我的课表", Sidebar::Timetable, cx))
-                    .child(self.side_icon("fail", "落选课程", Sidebar::Unsuccessful, cx))
+                    .child(self.side_icon("info", "信息", Sidebar::Info, cx))
+                    .child(self.side_icon("table", "课表", Sidebar::Timetable, cx))
+                    .child(self.side_icon("fail", "落选", Sidebar::Unsuccessful, cx))
                     .child(
                         div()
                             .id("volunteers")
@@ -889,7 +894,7 @@ impl AppView {
         let active = self.sidebar == panel;
         div()
             .id(id)
-            .w(px(48.))
+            .w(px(64.))
             .py_2()
             .rounded_sm()
             .when(active, |this| this.bg(rgb(BLUE_ACTIVE)))
