@@ -1519,11 +1519,7 @@ impl AppView {
                             .cursor_pointer()
                             .overflow_hidden()
                             .child(div().text_color(rgb(TEXT)).child(slot.course_name.clone()))
-                            .child(
-                                div()
-                                    .text_color(rgb(HINT))
-                                    .child(empty_dash(&slot.place).to_string()),
-                            )
+                            .child(div().text_color(rgb(HINT)).child(empty_dash(&slot.place)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_slot = Some(slot_index);
                                 cx.notify();
@@ -2271,8 +2267,12 @@ fn slot_detail(slot: &TimetableSlot) -> impl IntoElement {
     )
 }
 
-fn empty_dash(value: &str) -> &str {
-    if value.trim().is_empty() { "-" } else { value }
+fn empty_dash(value: &str) -> String {
+    if value.trim().is_empty() {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 fn empty_card(text: &'static str) -> impl IntoElement {

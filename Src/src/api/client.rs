@@ -2,7 +2,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::auth::{des, ocr};
@@ -149,7 +148,7 @@ impl serde::Serialize for CourseKind {
 
 impl<'de> serde::Deserialize<'de> for CourseKind {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let code = String::deserialize(deserializer)?;
+        let code = <String as serde::Deserialize>::deserialize(deserializer)?;
         Ok(match code.as_str() {
             "FANKC" => CourseKind::Program,
             "FAWKC" => CourseKind::UnProgram,
