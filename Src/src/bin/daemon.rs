@@ -1,6 +1,3 @@
-use std::thread;
-use std::time::Duration;
-
 use nnu_lesson_helper::{analyse, kernel, rush, store, watch};
 
 fn main() {
@@ -10,10 +7,6 @@ fn main() {
     println!("{}", watch::note());
     println!("{}", analyse::note());
     println!("{}: {}", store::note(), store::db_path().display());
-    if std::env::args().any(|arg| arg == "--once") {
-        return;
-    }
-    loop {
-        thread::sleep(Duration::from_secs(30));
-    }
+    let once = std::env::args().any(|arg| arg == "--once");
+    rush::run_loop(once);
 }

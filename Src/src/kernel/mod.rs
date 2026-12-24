@@ -1,7 +1,17 @@
+mod exec;
+mod model;
+mod solver;
+
+pub use exec::{check_ready, execute};
+pub use model::{
+    Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
+};
+pub use solver::{quick_topologies, solve};
+
 pub fn ready() -> bool {
-    false
+    true
 }
 
 pub fn note() -> &'static str {
-    "调度内核下一阶段接入. 只有抢课和监视的定时改动走这里"
+    "Kernel 负责求解、顺序执行、Failover 和 Rollback. 只有抢课和监视走这里"
 }

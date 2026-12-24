@@ -271,7 +271,7 @@ pub struct Course {
     pub classes: Vec<TeachingClass>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TeachingClass {
     pub id: String,
     pub course_number: String,
@@ -947,6 +947,93 @@ impl School {
             }
             other => Ok(other.clone()),
         }
+    }
+
+    pub fn class_free(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<bool, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/teachingclass/capacity.do?teachingClassId={teaching_class_id}&capacitySuffix=&xh={}&timestamp={}",
+            student.number,
+            now_ms()
+        );
+        let value = self.get_json(&url, Some(token))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"]
+                .as_str()
+                .unwrap_or("读取课容量失败")
+                .to_string());
+        }
+        let data = if value["data"].is_object() {
+            &value["data"]
+        } else {
+            &value
+        };
+        let Some(capacity) =
+            scalar_u32(data, "classCapacity").or_else(|| scalar_u32(data, "capacity"))
+        else {
+            return Err("课容量字段缺失".to_string());
+        };
+        let selected = scalar_u32(data, "numberOfSelected")
+            .or_else(|| scalar_u32(data, "selected"))
+            .unwrap_or(0);
+        Ok(selected < capacity)
+    }
+
+    pub fn can_choose(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/util/canchoose.do?xh={}&jxbid={teaching_class_id}&xklcdm={}&timestamp={}",
+            student.number,
+            student.batch_code,
+            now_ms()
+        );
+        let value = self.get_json(&url, Some(token))?;
+        if value["code"].as_str() == Some("1") {
+            Ok(())
+        } else {
+            Err(value["msg"].as_str().unwrap_or("当前不可选").to_string())
+        }
+    }
+
+    pub fn kernel_add(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+    ) -> Result<String, String> {
+        let phase = crate::phase::SelectPhase::of(student);
+        let mut data = serde_json::json!({
+            "operationType": "1",
+            "studentCode": student.number,
+            "electiveBatchCode": student.batch_code,
+            "teachingClassId": teaching_class_id,
+            "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
+            "campus": student.campus,
+            "teachingClassType": kind.code(),
+        });
+        if phase == crate::phase::SelectPhase::Preselect {
+            data["chooseVolunteer"] = serde_json::json!("1");
+        }
+        let add = serde_json::json!({ "data": data });
+        let value = self
+            .send(
+                self.http
+                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                    .header("token", token)
+                    .form(&[("addParam", add.to_string())]),
+            )
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("提交选课失败: {err}"))?;
+        self.finish_operate(student, token, &value, phase.choose_ok())
     }
 
     pub fn online_users(&self) -> Result<String, String> {

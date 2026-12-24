@@ -1,4 +1,5 @@
 mod app;
+mod mission;
 mod theme;
 
 use std::fs;

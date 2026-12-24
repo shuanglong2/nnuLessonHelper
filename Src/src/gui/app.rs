@@ -30,22 +30,22 @@ use crate::rush;
 use crate::store;
 use crate::watch;
 
-const BG: u32 = 0x282a36;
-const LINE: u32 = 0x44475a;
-const TEXT: u32 = 0xf8f8f2;
-const HINT: u32 = 0x8be9fd;
-const PURPLE: u32 = 0xbd93f9;
-const CYAN: u32 = 0x8be9fd;
-const GREEN: u32 = 0x50fa7b;
-const ORANGE: u32 = 0xffb86c;
-const RED: u32 = 0xff5555;
+pub(crate) const BG: u32 = 0x282a36;
+pub(crate) const LINE: u32 = 0x44475a;
+pub(crate) const TEXT: u32 = 0xf8f8f2;
+pub(crate) const HINT: u32 = 0x8be9fd;
+pub(crate) const PURPLE: u32 = 0xbd93f9;
+pub(crate) const CYAN: u32 = 0x8be9fd;
+pub(crate) const GREEN: u32 = 0x50fa7b;
+pub(crate) const ORANGE: u32 = 0xffb86c;
+pub(crate) const RED: u32 = 0xff5555;
 
-type FilterSelect = Entity<SelectState<SearchableVec<FilterOption>>>;
+pub(crate) type FilterSelect = Entity<SelectState<SearchableVec<FilterOption>>>;
 
 #[derive(Clone, PartialEq)]
-struct FilterOption {
-    code: String,
-    label: String,
+pub(crate) struct FilterOption {
+    pub(crate) code: String,
+    pub(crate) label: String,
 }
 
 impl SelectItem for FilterOption {
@@ -74,7 +74,7 @@ enum FilterField {
     Department,
 }
 
-struct AppView {
+pub(crate) struct AppView {
     username: Entity<InputState>,
     password: Entity<InputState>,
     search: Entity<InputState>,
@@ -95,15 +95,15 @@ struct AppView {
     cascade_loading: bool,
     filters_dirty: bool,
     pending_reload: bool,
-    status: SharedString,
+    pub(crate) status: SharedString,
     busy: bool,
     loading_more: bool,
     remember_password: bool,
     auto_login: bool,
     boot_progress: f32,
     pending_size: Option<Size<Pixels>>,
-    school: Option<School>,
-    session: Option<Session>,
+    pub(crate) school: Option<School>,
+    pub(crate) session: Option<Session>,
     page: Page,
     nav: Nav,
     kind: CourseKind,
@@ -111,7 +111,7 @@ struct AppView {
     course_page: CoursePage,
     course_scroll: ScrollHandle,
     expanded: Option<usize>,
-    selected: Vec<VolunteerItem>,
+    pub(crate) selected: Vec<VolunteerItem>,
     unsuccessful: Vec<UnsuccessfulItem>,
     timetable: Vec<TimetableSlot>,
     unarranged: Vec<TimetableSlot>,
@@ -120,6 +120,7 @@ struct AppView {
     confirm: Option<ConfirmAction>,
     latency_ms: Option<u128>,
     online_users: String,
+    pub(crate) mission: super::mission::MissionUi,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +143,7 @@ enum BootEvent {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Nav {
+pub(crate) enum Nav {
     Home,
     Manual(CourseKind),
     Query(QueryPage),
@@ -168,14 +169,14 @@ enum PersonalPage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RushPage {
+pub(crate) enum RushPage {
     Quick,
     Solve,
     Queue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WatchPage {
+pub(crate) enum WatchPage {
     Quick,
     Solve,
     Queue,
@@ -350,10 +351,11 @@ impl AppView {
             confirm: None,
             latency_ms: None,
             online_users: "--".to_string(),
+            mission: super::mission::MissionUi::new(window, cx),
         }
     }
 
-    fn phase(&self) -> SelectPhase {
+    pub(crate) fn phase(&self) -> SelectPhase {
         self.session
             .as_ref()
             .map(|session| SelectPhase::of(&session.student))
@@ -577,6 +579,10 @@ impl AppView {
             }
             Nav::Personal(PersonalPage::Timetable) => {
                 self.load_timetable(cx);
+            }
+            Nav::Rush(_) | Nav::Watch(_) => {
+                self.refresh_mission();
+                self.reload_selected(cx);
             }
             _ => cx.notify(),
         }
@@ -1058,7 +1064,7 @@ impl AppView {
             )
     }
 
-    fn shell(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn shell(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_1()
@@ -1280,7 +1286,7 @@ impl AppView {
             })
     }
 
-    fn main_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.nav {
             Nav::Home => self.home_page().into_any_element(),
             Nav::Manual(_) => self.course_board(cx, true).into_any_element(),
@@ -1290,16 +1296,12 @@ impl AppView {
                 self.unsuccessful_page().into_any_element()
             }
             Nav::Personal(PersonalPage::Timetable) => self.timetable_page(cx).into_any_element(),
-            Nav::Rush(page) => self
-                .placeholder_page("抢课", page.label(), rush::note())
-                .into_any_element(),
-            Nav::Watch(page) => self
-                .placeholder_page("监视", page.label(), watch::note())
-                .into_any_element(),
+            Nav::Rush(page) => self.rush_page(page, cx),
+            Nav::Watch(page) => self.watch_page(page, cx),
             Nav::Analyse(page) => self
                 .placeholder_page("分析", page.label(), analyse::note())
                 .into_any_element(),
-            Nav::Settings => self.settings_page().into_any_element(),
+            Nav::Settings => self.settings_page(cx).into_any_element(),
         }
     }
 
@@ -1308,7 +1310,7 @@ impl AppView {
             .latency_ms
             .map(|value| format!("{value} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let queue = "0";
+        let queue = store::active_job_count().to_string();
         let mut page = div()
             .id("home-page")
             .flex()
@@ -1322,7 +1324,7 @@ impl AppView {
                 div()
                     .flex()
                     .gap_3()
-                    .child(metric_card("任务列队", queue, PURPLE))
+                    .child(metric_card("任务列队", &queue, PURPLE))
                     .child(metric_card("延迟", &latency, CYAN))
                     .child(metric_card("时间", &clock_label(), ORANGE))
                     .child(metric_card("人数", &self.online_users, GREEN)),
@@ -1889,7 +1891,7 @@ impl AppView {
         })
     }
 
-    fn settings_page(&self) -> impl IntoElement {
+    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("settings-page")
             .flex()
@@ -1908,7 +1910,37 @@ impl AppView {
                         .child(format!("缓存: {}", store::db_path().display()))
                         .child(store::note())
                         .child(kernel::note())
-                        .child("Daemon 启停下一阶段再接"),
+                        .child(if rush::daemon_running() {
+                            "Daemon 正在运行"
+                        } else {
+                            "Daemon 未运行"
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-daemon-start")
+                                        .primary()
+                                        .label("启动 Daemon")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            match rush::start_daemon() {
+                                                Ok(()) => this.status = "已请求启动 Daemon".into(),
+                                                Err(err) => this.status = err.into(),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-daemon-stop")
+                                        .label("停止 Daemon")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            rush::stop_daemon();
+                                            this.status = "已请求停止 Daemon".into();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 ),
             )
     }
@@ -2790,7 +2822,7 @@ fn subscribe_filter(cx: &mut Context<AppView>, select: &FilterSelect, field: Fil
     .detach();
 }
 
-fn filter_select(
+pub(crate) fn filter_select(
     options: Vec<FilterOption>,
     selected: &str,
     searchable: bool,
@@ -2812,7 +2844,11 @@ fn filter_select(
     })
 }
 
-fn filter_box(select: &FilterSelect, prefix: &'static str, width: f32) -> impl IntoElement {
+pub(crate) fn filter_box(
+    select: &FilterSelect,
+    prefix: &'static str,
+    width: f32,
+) -> impl IntoElement {
     div()
         .w(px(width))
         .child(Select::new(select).title_prefix(prefix).placeholder("全部"))

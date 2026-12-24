@@ -58,6 +58,25 @@ pub fn auth_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("auth.json"))
 }
 
+pub fn exe_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn daemon_exe() -> PathBuf {
+    exe_dir().join("nnu-lesson-daemon.exe")
+}
+
+pub fn daemon_alive_path() -> PathBuf {
+    exe_dir().join("daemon.alive")
+}
+
+pub fn daemon_stop_path() -> PathBuf {
+    exe_dir().join("daemon.stop")
+}
+
 fn looks_like_root(path: &Path) -> bool {
     path.join("Res").join("cred.env").is_file()
         || path.join("Src").join("Cargo.toml").is_file()
