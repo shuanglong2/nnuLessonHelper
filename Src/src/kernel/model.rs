@@ -49,7 +49,9 @@ impl Default for CourseNode {
             slots: Vec::new(),
         }
     }
+}
 
+impl CourseNode {
     pub fn meetings(&self) -> Vec<(u32, u32, u32)> {
         if !self.slots.is_empty() {
             return self.slots.clone();

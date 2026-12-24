@@ -129,9 +129,10 @@ impl QuickView {
             cx.notify();
             cx.spawn_in(window, async move |this, cx| {
                 let add_id = add_id.clone();
+                let check_id = add_id.clone();
                 let free = cx
                     .background_spawn(async move {
-                        school.class_free(&session.student, &session.token, &add_id)
+                        school.class_free(&session.student, &session.token, &check_id)
                     })
                     .await;
                 this.update_in(cx, |this, window, cx| {
