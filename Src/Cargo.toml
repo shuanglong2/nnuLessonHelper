@@ -21,9 +21,11 @@ path = "src/bin/daemon.rs"
 
 [profile.release]
 opt-level = 3
-strip = true
+codegen-units = 256
+strip = false
 panic = "abort"
 incremental = false
+lto = false
 
 [dependencies]
 base64 = "0.22"

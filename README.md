@@ -46,7 +46,7 @@ Src/src/
 
 ## 编译
 
-本地不编译. 推送到 `main` 后由 GitHub Actions 在 `windows-latest` 上用 MSVC 编译 win x64 release, 产物下载到 `Publish`.
+本地不编译. 推送到 `main` 后由 GitHub Actions 在 `windows-latest` 上用固定的 Rust 1.101.0 MSVC 编译 win x64 release, 产物下载到 `Publish`. 依赖和已编译 crate 走 Actions Cache, 工具链升级前不会整库重编.
 
 ## MCP
 
