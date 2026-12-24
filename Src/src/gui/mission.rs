@@ -1,7 +1,8 @@
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::app::{AppView, HINT, LINE, TEXT};
@@ -13,6 +14,7 @@ use crate::store::{self, Job, JobKind, JobStatus};
 pub struct MissionUi {
     pub jobs: Vec<store::Job>,
     pub daemon_running: bool,
+    pub expanded: Vec<String>,
 }
 
 impl MissionUi {
@@ -20,6 +22,7 @@ impl MissionUi {
         Self {
             jobs: store::list_jobs(),
             daemon_running: rush::daemon_running(),
+            expanded: Vec::new(),
         }
     }
 }
@@ -48,7 +51,8 @@ impl AppView {
             );
         }
         for job in jobs {
-            list = list.child(Self::job_card(job, cx));
+            let expanded = self.mission.expanded.iter().any(|id| id == &job.id);
+            list = list.child(Self::job_card(job, expanded, cx));
         }
 
         div()
@@ -71,9 +75,9 @@ impl AppView {
                             .gap_2()
                             .child(div().text_color(rgb(HINT)).child(
                                 if self.mission.daemon_running {
-                                    "Daemon 正在运行. 快速和求解都在独立窗口里完成"
+                                    "后台正在运行. 新任务入队后是暂停, 在卡片上启动才会执行"
                                 } else {
-                                    "Daemon 未运行, 入队后需要启动后台"
+                                    "后台未运行. 任务可在这里管理, Daemon 请到主页启动"
                                 },
                             ))
                             .child(
@@ -106,30 +110,6 @@ impl AppView {
                                             }),
                                         ),
                                     )
-                                    .child(
-                                        Button::new("daemon-start").label("启动 Daemon").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                match rush::start_daemon() {
-                                                    Ok(()) => {
-                                                        this.status = "已请求启动 Daemon".into()
-                                                    }
-                                                    Err(err) => this.status = err.into(),
-                                                }
-                                                this.refresh_mission();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new("daemon-stop").label("停止 Daemon").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                rush::stop_daemon();
-                                                this.status = "已请求停止 Daemon".into();
-                                                this.refresh_mission();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
                                     .child(Button::new("queue-refresh").label("刷新").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.refresh_mission();
@@ -143,12 +123,46 @@ impl AppView {
             .child(div().text_color(rgb(HINT)).child(self.status.clone()))
     }
 
-    fn job_card(job: Job, cx: &mut Context<Self>) -> impl IntoElement {
+    fn job_card(job: Job, expanded: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let id = job.id.clone();
         let pause_id = id.clone();
         let start_id = id.clone();
         let delete_id = id.clone();
-        let mut card = div()
+        let expand_id = id.clone();
+        let daemon_running = rush::daemon_running();
+        let mut steps = div().flex().flex_col().gap_1();
+        let step_limit = if expanded {
+            job.plan.steps.len()
+        } else {
+            job.plan.steps.len().min(4)
+        };
+        for (index, step) in job.plan.steps.iter().take(step_limit).enumerate() {
+            steps = steps.child(div().text_color(rgb(TEXT)).child(format!(
+                "{}. {}  {}  {}",
+                index + 1,
+                step.op.label(),
+                step.teaching_class_id,
+                step.note
+            )));
+        }
+        if !expanded && job.plan.steps.len() > 4 {
+            steps = steps.child(
+                div()
+                    .text_color(rgb(HINT))
+                    .child(format!("还有 {} 步, 展开后查看", job.plan.steps.len() - 4)),
+            );
+        }
+        let mut logs = div().flex().flex_col().gap_1();
+        let log_iter: Vec<_> = if expanded {
+            job.log.clone()
+        } else {
+            job.log.iter().rev().take(3).rev().cloned().collect()
+        };
+        for line in log_iter {
+            logs = logs.child(div().text_color(rgb(HINT)).child(line));
+        }
+
+        let card = div()
             .p_3()
             .rounded_lg()
             .border_1()
@@ -160,99 +174,106 @@ impl AppView {
                 div()
                     .flex()
                     .justify_between()
-                    .items_start()
+                    .items_center()
                     .gap_3()
+                    .child(div().text_color(rgb(TEXT)).child(job.name.clone()))
+                    .child(status_tag(job.status)),
+            )
+            .child(div().text_color(rgb(HINT)).child(job.message.clone()))
+            .child(div().text_color(rgb(HINT)).child(format!(
+                "目标 [{}]    {}    {} 步",
+                job.plan.target.join(", "),
+                open_at_label(job.open_at),
+                job.plan.steps.len()
+            )))
+            .child(steps)
+            .when(!job.log.is_empty(), |this| this.child(logs))
+            .when(job.status == JobStatus::Running, |this| {
+                this.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child("执行中不能暂停或删除, 等本轮结束后再管理"),
+                )
+            })
+            .when(job.status == JobStatus::Queued && !daemon_running, |this| {
+                this.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child("任务已启动, 但后台未运行, 请到主页启动 Daemon"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_1()
-                            .child(div().text_color(rgb(TEXT)).child(job.name.clone()))
-                            .child(div().text_color(rgb(HINT)).child(job.message.clone()))
-                            .child(
-                                div()
-                                    .text_color(rgb(HINT))
-                                    .child(format!("目标 [{}]", job.plan.target.join(", "))),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(HINT))
-                                    .child(open_at_label(job.open_at)),
-                            ),
+                        Button::new(SharedString::from(format!("start-{id}")))
+                            .primary()
+                            .label("启动")
+                            .disabled(!job.status.can_start())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if store::start_job(&start_id) {
+                                    this.status = if rush::daemon_running() {
+                                        "任务已启动".into()
+                                    } else {
+                                        "任务已启动, 请到主页启动 Daemon".into()
+                                    };
+                                } else {
+                                    this.status = "当前状态不能启动".into();
+                                }
+                                this.refresh_mission();
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap_2()
-                            .child(status_tag(job.status))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(SharedString::from(format!("pause-{id}")))
-                                            .small()
-                                            .label("暂停")
-                                            .disabled(!job.status.can_pause())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if store::pause_job(&pause_id) {
-                                                    this.status = "任务已暂停".into();
-                                                } else {
-                                                    this.status = "当前状态不能暂停".into();
-                                                }
-                                                this.refresh_mission();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("start-{id}")))
-                                            .small()
-                                            .primary()
-                                            .label("启动")
-                                            .disabled(!job.status.can_start())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if store::start_job(&start_id) {
-                                                    let _ = rush::start_daemon();
-                                                    this.status = "任务已启动".into();
-                                                } else {
-                                                    this.status = "当前状态不能启动".into();
-                                                }
-                                                this.refresh_mission();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("delete-{id}")))
-                                            .small()
-                                            .danger()
-                                            .label("删除")
-                                            .disabled(!job.status.can_delete())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if store::delete_job(&delete_id) {
-                                                    this.status = "任务已删除".into();
-                                                } else {
-                                                    this.status = "执行中的任务不能删除".into();
-                                                }
-                                                this.refresh_mission();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
+                        Button::new(SharedString::from(format!("pause-{id}")))
+                            .label("暂停")
+                            .disabled(!job.status.can_pause())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if store::pause_job(&pause_id) {
+                                    this.status = "任务已暂停".into();
+                                } else {
+                                    this.status = "当前状态不能暂停".into();
+                                }
+                                this.refresh_mission();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("delete-{id}")))
+                            .danger()
+                            .label("删除")
+                            .disabled(!job.status.can_delete())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if store::delete_job(&delete_id) {
+                                    this.mission.expanded.retain(|item| item != &delete_id);
+                                    this.status = "任务已删除".into();
+                                } else {
+                                    this.status = "执行中的任务不能删除".into();
+                                }
+                                this.refresh_mission();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("expand-{id}")))
+                            .label(if expanded { "收起" } else { "展开" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(index) = this
+                                    .mission
+                                    .expanded
+                                    .iter()
+                                    .position(|item| item == &expand_id)
+                                {
+                                    this.mission.expanded.remove(index);
+                                } else {
+                                    this.mission.expanded.push(expand_id.clone());
+                                }
+                                cx.notify();
+                            })),
                     ),
             );
-        for line in job.log.iter().rev().take(4).rev() {
-            card = card.child(div().text_color(rgb(TEXT)).child(line.clone()));
-        }
-        if job.status == JobStatus::Running {
-            card = card.child(
-                div()
-                    .text_color(rgb(HINT))
-                    .child("执行中不能暂停或删除, 等本轮结束后再管理"),
-            );
-        }
         card
     }
 

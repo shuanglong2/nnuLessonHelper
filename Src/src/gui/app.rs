@@ -1231,7 +1231,7 @@ impl AppView {
 
     fn main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.nav {
-            Nav::Home => self.home_page().into_any_element(),
+            Nav::Home => self.home_page(cx).into_any_element(),
             Nav::Manual(_) => self.course_board(cx, true).into_any_element(),
             Nav::Query(page) => self.query_page(page, cx).into_any_element(),
             Nav::Personal(PersonalPage::Selected) => self.selected_page(cx).into_any_element(),
@@ -1250,12 +1250,21 @@ impl AppView {
         }
     }
 
-    fn home_page(&self) -> impl IntoElement {
+    fn home_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_mission();
         let latency = self
             .latency_ms
             .map(|value| format!("{value} ms"))
             .unwrap_or_else(|| "--".to_string());
         let queue = store::active_job_count().to_string();
+        let paused = self
+            .mission
+            .jobs
+            .iter()
+            .filter(|job| job.status == store::JobStatus::Paused)
+            .count()
+            .to_string();
+        let daemon_running = self.mission.daemon_running;
         let mut page = div()
             .id("home-page")
             .flex()
@@ -1269,7 +1278,8 @@ impl AppView {
                 div()
                     .flex()
                     .gap_3()
-                    .child(metric_card("任务列队", &queue, PURPLE))
+                    .child(metric_card("执行列队", &queue, PURPLE))
+                    .child(metric_card("待启动", &paused, ORANGE))
                     .child(metric_card("延迟", &latency, CYAN))
                     .child(metric_card("时间", &clock_label(), ORANGE))
                     .child(metric_card("人数", &self.online_users, GREEN)),
@@ -1308,16 +1318,57 @@ impl AppView {
             );
         }
         page.child(
-            GroupBox::new().outline().title("后台").child(
+            GroupBox::new().fill().title("后台 Daemon").child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .text_color(rgb(HINT))
-                    .child(kernel::note())
-                    .child(rush::note())
-                    .child(watch::note())
-                    .child(store::note()),
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(if daemon_running {
+                                Tag::success().child("正在运行")
+                            } else {
+                                Tag::warning().child("未运行")
+                            })
+                            .child(
+                                div().text_color(rgb(HINT)).child(
+                                    "Daemon 不会随入队或启动任务自动打开, 只在这里启动和关闭",
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("home-daemon-start")
+                                    .primary()
+                                    .label("启动 Daemon")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match rush::start_daemon() {
+                                            Ok(()) => this.status = "已请求启动 Daemon".into(),
+                                            Err(err) => this.status = err.into(),
+                                        }
+                                        this.refresh_mission();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("home-daemon-stop")
+                                    .label("关闭 Daemon")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        rush::stop_daemon();
+                                        this.status = "已请求关闭 Daemon".into();
+                                        this.refresh_mission();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_color(rgb(HINT)).child(kernel::note()))
+                    .child(div().text_color(rgb(HINT)).child(rush::note()))
+                    .child(div().text_color(rgb(HINT)).child(watch::note())),
             ),
         )
         .child(div().text_color(rgb(HINT)).child(self.status.clone()))

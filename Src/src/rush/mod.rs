@@ -39,8 +39,8 @@ pub fn enqueue_job(
         plan,
         watch,
         open_at,
-        status: JobStatus::Queued,
-        message: "已入队".to_string(),
+        status: JobStatus::Paused,
+        message: "已入队, 在列队中启动".to_string(),
         log: Vec::new(),
         created_at: now,
     };

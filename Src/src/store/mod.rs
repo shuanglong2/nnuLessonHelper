@@ -190,7 +190,7 @@ pub fn start_job(id: &str) -> bool {
         return false;
     }
     job.status = JobStatus::Queued;
-    job.message = "已启动, 等待 Daemon 执行".to_string();
+    job.message = "已启动, 等待后台执行".to_string();
     put_job(&job);
     true
 }

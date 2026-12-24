@@ -11,7 +11,6 @@ use super::mission::parse_open_at;
 use crate::api::{School, Session};
 use crate::kernel::{self, WatchSpec};
 use crate::phase::SelectPhase;
-use crate::rush;
 use crate::store::JobKind;
 use crate::watch;
 
@@ -173,11 +172,10 @@ impl QuickView {
                 watch::enqueue(plan, watch.unwrap_or_default(), open_at);
             }
         }
-        let _ = rush::start_daemon();
         if let Some(host) = self.host.upgrade() {
             host.update(cx, |this, cx| {
                 this.refresh_mission();
-                this.status = "快速任务已入队".into();
+                this.status = "快速任务已入队, 请在列队中启动".into();
                 cx.notify();
             });
         }

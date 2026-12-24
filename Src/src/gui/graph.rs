@@ -1290,11 +1290,10 @@ impl SolveView {
                 );
             }
         }
-        let _ = rush::start_daemon();
         if let Some(host) = self.host.upgrade() {
             host.update(cx, |this, cx| {
                 this.refresh_mission();
-                this.status = "求解任务已入队".into();
+                this.status = "求解任务已入队, 请在列队中启动".into();
                 cx.notify();
             });
         }
