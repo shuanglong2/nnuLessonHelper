@@ -268,16 +268,16 @@ impl AppView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("请输入关键字"));
         let query_name = cx.new(|cx| InputState::new(window, cx).placeholder("课程名称或课号"));
         let query_teacher = cx.new(|cx| InputState::new(window, cx).placeholder("老师姓名"));
-        let capacity = filter_select(capacity_options(), "2", window, cx);
-        let conflict = filter_select(conflict_options(), "2", window, cx);
-        let nature = filter_select(nature_options(), "", window, cx);
-        let category = filter_select(category_options(), "", window, cx);
-        let public_category = filter_select(public_category_options(), "", window, cx);
-        let grade = filter_select(all_option("全部"), "", window, cx);
-        let college = filter_select(all_option("全部"), "", window, cx);
-        let major = filter_select(all_option("全部"), "", window, cx);
-        let retake_type = filter_select(retake_options(), "", window, cx);
-        let department = filter_select(department_options(), "", window, cx);
+        let capacity = filter_select(capacity_options(), "2", false, window, cx);
+        let conflict = filter_select(conflict_options(), "2", false, window, cx);
+        let nature = filter_select(nature_options(), "", false, window, cx);
+        let category = filter_select(category_options(), "", true, window, cx);
+        let public_category = filter_select(public_category_options(), "", true, window, cx);
+        let grade = filter_select(all_option("全部"), "", true, window, cx);
+        let college = filter_select(all_option("全部"), "", true, window, cx);
+        let major = filter_select(all_option("全部"), "", true, window, cx);
+        let retake_type = filter_select(retake_options(), "", false, window, cx);
+        let department = filter_select(department_options(), "", true, window, cx);
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && matches!(this.nav, Nav::Manual(_))
             {
@@ -2129,40 +2129,40 @@ impl AppView {
             .items_center()
             .gap_2();
         if self.phase() == SelectPhase::Direct && self.kind != CourseKind::School {
-            bar = bar.child(filter_box(&self.capacity, "是否已满: ", 168., false));
+            bar = bar.child(filter_box(&self.capacity, "是否已满: ", 168.));
         }
         match self.kind {
             CourseKind::Recommend | CourseKind::Program | CourseKind::Sport => {
                 bar = bar
-                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
-                    .child(filter_box(&self.nature, "性质: ", 148., false))
-                    .child(filter_box(&self.category, "类别: ", 196., true));
+                    .child(filter_box(&self.conflict, "冲突: ", 148.))
+                    .child(filter_box(&self.nature, "性质: ", 148.))
+                    .child(filter_box(&self.category, "类别: ", 196.));
             }
             CourseKind::UnProgram | CourseKind::Minor => {
                 bar = bar
-                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
-                    .child(filter_box(&self.nature, "性质: ", 148., false))
-                    .child(filter_box(&self.category, "类别: ", 196., true))
-                    .child(filter_box(&self.grade, "年级: ", 140., true))
-                    .child(filter_box(&self.college, "院系: ", 220., true))
-                    .child(filter_box(&self.major, "专业: ", 220., true));
+                    .child(filter_box(&self.conflict, "冲突: ", 148.))
+                    .child(filter_box(&self.nature, "性质: ", 148.))
+                    .child(filter_box(&self.category, "类别: ", 196.))
+                    .child(filter_box(&self.grade, "年级: ", 140.))
+                    .child(filter_box(&self.college, "院系: ", 220.))
+                    .child(filter_box(&self.major, "专业: ", 220.));
             }
             CourseKind::Public => {
                 bar = bar
-                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
-                    .child(filter_box(&self.public_category, "类别: ", 240., true));
+                    .child(filter_box(&self.conflict, "冲突: ", 148.))
+                    .child(filter_box(&self.public_category, "类别: ", 240.));
             }
             CourseKind::Retake => {
                 bar = bar
-                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
-                    .child(filter_box(&self.nature, "性质: ", 148., false))
-                    .child(filter_box(&self.category, "类别: ", 196., true))
-                    .child(filter_box(&self.retake_type, "选课类型: ", 168., false));
+                    .child(filter_box(&self.conflict, "冲突: ", 148.))
+                    .child(filter_box(&self.nature, "性质: ", 148.))
+                    .child(filter_box(&self.category, "类别: ", 196.))
+                    .child(filter_box(&self.retake_type, "选课类型: ", 168.));
             }
             CourseKind::School => {
                 bar = bar
-                    .child(filter_box(&self.department, "开课单位: ", 240., true))
-                    .child(filter_box(&self.public_category, "类别: ", 240., true));
+                    .child(filter_box(&self.department, "开课单位: ", 240.))
+                    .child(filter_box(&self.public_category, "类别: ", 240.));
             }
         }
         bar.child(div().w(px(240.)).child(Input::new(&self.search)))
@@ -2793,6 +2793,7 @@ fn subscribe_filter(cx: &mut Context<AppView>, select: &FilterSelect, field: Fil
 fn filter_select(
     options: Vec<FilterOption>,
     selected: &str,
+    searchable: bool,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> FilterSelect {
@@ -2807,21 +2808,14 @@ fn filter_select(
             window,
             cx,
         )
+        .searchable(searchable)
     })
 }
 
-fn filter_box(
-    select: &FilterSelect,
-    prefix: &'static str,
-    width: f32,
-    searchable: bool,
-) -> impl IntoElement {
-    div().w(px(width)).child(
-        Select::new(select)
-            .title_prefix(prefix)
-            .placeholder("全部")
-            .searchable(searchable),
-    )
+fn filter_box(select: &FilterSelect, prefix: &'static str, width: f32) -> impl IntoElement {
+    div()
+        .w(px(width))
+        .child(Select::new(select).title_prefix(prefix).placeholder("全部"))
 }
 
 fn set_filter_items(
