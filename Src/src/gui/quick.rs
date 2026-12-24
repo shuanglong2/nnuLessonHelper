@@ -11,6 +11,7 @@ use super::mission::parse_open_at;
 use crate::api::{School, Session};
 use crate::kernel::{self, WatchSpec};
 use crate::phase::SelectPhase;
+use crate::rush;
 use crate::store::JobKind;
 use crate::watch;
 
