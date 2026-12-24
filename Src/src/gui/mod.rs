@@ -1,6 +1,7 @@
 mod app;
 mod graph;
 mod mission;
+mod quick;
 mod theme;
 
 use std::fs;

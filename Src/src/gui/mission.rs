@@ -1,113 +1,23 @@
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::select::{SearchableVec, SelectEvent};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::app::{
-    AppView, FilterOption, FilterSelect, HINT, LINE, TEXT, filter_box, filter_select,
-};
-use crate::api::{CourseKind, CourseQuery, TeachingClass};
-use crate::kernel::{self, CourseNode, Plan, Topology, WatchSpec};
+use super::app::{AppView, HINT, LINE, TEXT};
+use super::graph::SolveView;
+use super::quick::QuickView;
 use crate::rush;
 use crate::store::{self, JobKind, JobStatus};
-use crate::watch;
 
 pub struct MissionUi {
-    pub name: Entity<InputState>,
-    pub open_at: Entity<InputState>,
-    pub node_id: Entity<InputState>,
-    pub node_label: Entity<InputState>,
-    pub node_group: Entity<InputState>,
-    pub node_rank: Entity<InputState>,
-    pub allow_empty: Entity<InputState>,
-    pub selected_id: Option<String>,
-    pub pending_port: Option<(String, super::graph::PortKind)>,
-    pub drag: Option<super::graph::DragState>,
-    pub quick_search: Entity<InputState>,
-    pub node_kind: FilterSelect,
-    pub quick_kind: FilterSelect,
-    pub kind: CourseKind,
-    pub search_kind: CourseKind,
-    pub topology: Topology,
-    pub plan: Option<Plan>,
-    pub quick_rows: Vec<CourseNode>,
-    pub search_hits: Vec<TeachingClass>,
-    pub watch_capacity: bool,
-    pub watch_conflict: bool,
     pub jobs: Vec<store::Job>,
     pub daemon_running: bool,
 }
 
 impl MissionUi {
-    pub fn new(window: &mut Window, cx: &mut Context<AppView>) -> Self {
-        let node_kind = filter_select(
-            kind_options(),
-            CourseKind::Recommend.code(),
-            true,
-            window,
-            cx,
-        );
-        let quick_kind = filter_select(
-            kind_options(),
-            CourseKind::Recommend.code(),
-            true,
-            window,
-            cx,
-        );
-        cx.subscribe(
-            &node_kind,
-            |this, _, event: &SelectEvent<SearchableVec<FilterOption>>, cx| {
-                if let SelectEvent::Confirm(Some(code)) = event {
-                    this.mission.kind = kind_from_code(code);
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &quick_kind,
-            |this, _, event: &SelectEvent<SearchableVec<FilterOption>>, cx| {
-                if let SelectEvent::Confirm(Some(code)) = event {
-                    this.mission.search_kind = kind_from_code(code);
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
+    pub fn new(_window: &mut Window, _cx: &mut Context<AppView>) -> Self {
         Self {
-            name: input(window, cx, "任务名称"),
-            open_at: input(
-                window,
-                cx,
-                "开放时刻, 空则立即. 例 14:00 或 2026-12-24 14:00",
-            ),
-            node_id: input(window, cx, "教学班编号"),
-            node_label: input(window, cx, "课程名或备注"),
-            node_group: input(window, cx, "课种分组, 同组互斥"),
-            node_rank: input(window, cx, "志愿序, 越小越高"),
-            allow_empty: input(window, cx, "允许空窗的课种"),
-            selected_id: None,
-            pending_port: None,
-            drag: None,
-            quick_search: input(window, cx, "课程名, 课号或老师"),
-            node_kind,
-            quick_kind,
-            kind: CourseKind::Recommend,
-            search_kind: CourseKind::Recommend,
-            topology: Topology {
-                name: "求解任务".to_string(),
-                ..Topology::default()
-            },
-            plan: None,
-            quick_rows: Vec::new(),
-            search_hits: Vec::new(),
-            watch_capacity: true,
-            watch_conflict: true,
             jobs: store::list_jobs(),
             daemon_running: rush::daemon_running(),
         }
@@ -120,162 +30,7 @@ impl AppView {
         self.mission.daemon_running = rush::daemon_running();
     }
 
-    pub(crate) fn rush_page(
-        &mut self,
-        page: super::app::RushPage,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match page {
-            super::app::RushPage::Quick => self.quick_page(JobKind::Rush, cx).into_any_element(),
-            super::app::RushPage::Solve => self.solve_page(JobKind::Rush, cx),
-            super::app::RushPage::Queue => self.queue_page(JobKind::Rush, cx).into_any_element(),
-        }
-    }
-
-    pub(crate) fn watch_page(
-        &mut self,
-        page: super::app::WatchPage,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match page {
-            super::app::WatchPage::Quick => self.quick_page(JobKind::Watch, cx).into_any_element(),
-            super::app::WatchPage::Solve => self.solve_page(JobKind::Watch, cx),
-            super::app::WatchPage::Queue => self.queue_page(JobKind::Watch, cx).into_any_element(),
-        }
-    }
-
-    fn quick_page(&mut self, kind: JobKind, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut hits = div().flex().flex_col().gap_2();
-        if self.mission.search_hits.is_empty() {
-            hits = hits.child(empty_hint("搜索后把教学班加入快速列表"));
-        }
-        for (index, class) in self.mission.search_hits.iter().enumerate() {
-            let class = class.clone();
-            hits = hits.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_color(rgb(TEXT)).child(format!(
-                        "[{}] {}  {}",
-                        class.course_number, class.course_name, class.course_index
-                    )))
-                    .child(div().text_color(rgb(HINT)).child(format!(
-                        "{}  {}  容量 {}/{}",
-                        class.teacher, class.place, class.selected_count, class.capacity
-                    )))
-                    .child(
-                        Button::new(SharedString::from(format!("quick-add-{index}")))
-                            .small()
-                            .label("加入快速列表")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_quick_class(class.clone(), cx)
-                            })),
-                    ),
-            );
-        }
-
-        let mut rows = div().flex().flex_col().gap_2();
-        if self.mission.quick_rows.is_empty() {
-            rows = rows.child(empty_hint("同一课种会收成一个 XOR 替换包"));
-        }
-        for (index, node) in self.mission.quick_rows.iter().enumerate() {
-            rows = rows.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .flex()
-                    .justify_between()
-                    .child(div().text_color(rgb(TEXT)).child(format!(
-                        "[{}] {}  组 {}  序 {}",
-                        node.teaching_class_id, node.label, node.group, node.rank
-                    )))
-                    .child(
-                        Button::new(SharedString::from(format!("quick-del-{index}")))
-                            .small()
-                            .danger()
-                            .label("移除")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mission.quick_rows.remove(index);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-
-        div()
-            .id(SharedString::from(format!("quick-{}", kind.label())))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p_5()
-            .gap_3()
-            .overflow_y_scroll()
-            .child(
-                GroupBox::new()
-                    .fill()
-                    .title(format!("{}  快速", kind.label()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(rgb(HINT))
-                                    .child("只填待抢班. 同课种互斥, 不同课种拆成多条任务"),
-                            )
-                            .child(Input::new(&self.mission.open_at))
-                            .when(kind == JobKind::Watch, |this| {
-                                this.child(self.watch_flags(cx))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(filter_box(&self.mission.quick_kind, "类别: ", 180.))
-                                    .child(
-                                        div()
-                                            .w(px(280.))
-                                            .child(Input::new(&self.mission.quick_search)),
-                                    )
-                                    .child(
-                                        Button::new("quick-search")
-                                            .primary()
-                                            .label("搜索")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.search_quick(cx)),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "quick-solve-{}",
-                                            kind.label()
-                                        )))
-                                        .label("求解并入队")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.queue_quick(kind, cx)
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(GroupBox::new().outline().title("搜索结果").child(hits))
-            .child(GroupBox::new().outline().title("快速列表").child(rows))
-            .child(div().text_color(rgb(HINT)).child(self.status.clone()))
-    }
-
-    fn queue_page(&mut self, kind: JobKind, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn queue_page(&mut self, kind: JobKind, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_mission();
         let mut list = div().flex().flex_col().gap_2();
         let jobs: Vec<_> = self
@@ -286,7 +41,11 @@ impl AppView {
             .cloned()
             .collect();
         if jobs.is_empty() {
-            list = list.child(empty_hint("还没有任务"));
+            list = list.child(
+                div()
+                    .text_color(rgb(HINT))
+                    .child("还没有任务. 用快速添加简单退选, 或用求解画关系图"),
+            );
         }
         for job in jobs {
             let id = job.id.clone();
@@ -350,7 +109,7 @@ impl AppView {
                             .gap_2()
                             .child(div().text_color(rgb(HINT)).child(
                                 if self.mission.daemon_running {
-                                    "Daemon 正在运行"
+                                    "Daemon 正在运行. 快速和求解都在独立窗口里完成"
                                 } else {
                                     "Daemon 未运行, 入队后需要启动后台"
                                 },
@@ -358,12 +117,36 @@ impl AppView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(
-                                        Button::new("daemon-start")
-                                            .primary()
-                                            .label("启动 Daemon")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        Button::new(SharedString::from(format!(
+                                            "queue-quick-{}",
+                                            kind.label()
+                                        )))
+                                        .primary()
+                                        .label("快速")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_quick_window(kind, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "queue-solve-{}",
+                                            kind.label()
+                                        )))
+                                        .label("求解")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_solve_window(kind, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("daemon-start").label("启动 Daemon").on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 match rush::start_daemon() {
                                                     Ok(()) => {
                                                         this.status = "已请求启动 Daemon".into()
@@ -372,7 +155,8 @@ impl AppView {
                                                 }
                                                 this.refresh_mission();
                                                 cx.notify();
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         Button::new("daemon-stop").label("停止 Daemon").on_click(
@@ -394,311 +178,106 @@ impl AppView {
                     ),
             )
             .child(list)
+            .child(div().text_color(rgb(HINT)).child(self.status.clone()))
     }
 
-    pub(crate) fn watch_flags(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .gap_3()
-            .child(
-                Checkbox::new("watch-capacity")
-                    .label("监视余量")
-                    .checked(self.mission.watch_capacity)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.mission.watch_capacity = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Checkbox::new("watch-conflict")
-                    .label("监视冲突")
-                    .checked(self.mission.watch_conflict)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.mission.watch_conflict = *checked;
-                        cx.notify();
-                    })),
-            )
-    }
-
-    pub(crate) fn add_allow_empty(&mut self, cx: &mut Context<Self>) {
-        let group = self.mission.allow_empty.read(cx).value().trim().to_string();
-        if group.is_empty() {
-            return;
-        }
-        if !self
-            .mission
-            .topology
-            .allow_empty
-            .iter()
-            .any(|item| item == &group)
-        {
-            self.mission.topology.allow_empty.push(group);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn solve_mission(&mut self, cx: &mut Context<Self>) {
-        self.mission.topology.name =
-            nonempty(self.mission.name.read(cx).value().as_ref(), "求解任务");
-        if let Err(err) = self.apply_graph_for_solve() {
-            self.status = err.clone().into();
-            self.mission.plan = Some(crate::kernel::Plan::failed(
-                self.mission.topology.name.clone(),
-                err,
-                self.mission.topology.clone(),
-            ));
-            cx.notify();
-            return;
-        }
-        let plan = kernel::solve(&self.mission.topology);
-        self.status = if plan.success {
-            format!("求解成功, {} 步", plan.steps.len()).into()
-        } else {
-            plan.error.clone().into()
-        };
-        self.mission.plan = Some(plan);
-        cx.notify();
-    }
-
-    pub(crate) fn queue_current_plan(&mut self, kind: JobKind, cx: &mut Context<Self>) {
-        if self.mission.plan.as_ref().is_none_or(|plan| !plan.success) {
-            self.solve_mission(cx);
-        }
-        let Some(plan) = self.mission.plan.clone() else {
-            return;
-        };
-        if !plan.success {
-            return;
-        }
-        self.enqueue_plan(kind, plan, cx);
-    }
-
-    fn queue_quick(&mut self, kind: JobKind, cx: &mut Context<Self>) {
-        if self.mission.quick_rows.is_empty() {
-            self.status = "请先加入待抢班".into();
-            cx.notify();
-            return;
-        }
-        let prefix = nonempty(self.mission.name.read(cx).value().as_ref(), "快速抢课");
-        let topologies = kernel::quick_topologies(&prefix, &self.mission.quick_rows);
-        let mut queued = 0;
-        for topology in topologies {
-            let plan = kernel::solve(&topology);
-            if !plan.success {
-                self.status = plan.error.into();
-                cx.notify();
-                return;
-            }
-            self.enqueue_plan(kind, plan, cx);
-            queued += 1;
-        }
-        self.status = format!("已入队 {queued} 条任务").into();
-        cx.notify();
-    }
-
-    fn enqueue_plan(&mut self, kind: JobKind, plan: Plan, cx: &mut Context<Self>) {
-        let open_at = parse_open_at(self.mission.open_at.read(cx).value().as_ref());
-        match kind {
-            JobKind::Rush => {
-                rush::enqueue(plan, open_at);
-            }
-            JobKind::Watch => {
-                watch::enqueue(
-                    plan,
-                    WatchSpec {
-                        require_capacity: self.mission.watch_capacity,
-                        require_conflict: self.mission.watch_conflict,
-                        interval_ms: 2000,
-                    },
-                    open_at,
-                );
-            }
-        }
-        let _ = rush::start_daemon();
-        self.refresh_mission();
-        self.status = "任务已入队".into();
-        cx.notify();
-    }
-
-    pub(crate) fn search_quick(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
-            return;
-        };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let query = CourseQuery {
-            kind: self.mission.search_kind,
-            keyword: self.mission.quick_search.read(cx).value().to_string(),
-            conflict: "2".to_string(),
-            capacity: "2".to_string(),
-            ..CourseQuery::default()
-        };
-        self.status = "正在搜索...".into();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    school.courses(&session.student, &session.token, &query)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(page) => {
-                        let mut hits = Vec::new();
-                        for course in page.courses {
-                            if course.classes.is_empty() {
-                                hits.push(TeachingClass {
-                                    id: course.number.clone(),
-                                    course_number: course.number,
-                                    course_name: course.name,
-                                    course_index: String::new(),
-                                    teacher: String::new(),
-                                    place: String::new(),
-                                    capacity: String::new(),
-                                    first_volunteer: String::new(),
-                                    selected_count: String::new(),
-                                    credit: course.credit,
-                                    conflict: false,
-                                    conflict_desc: String::new(),
-                                    chosen: course.selected,
-                                    volunteer: String::new(),
-                                    can_operate: false,
-                                    school_term: String::new(),
-                                });
-                            } else {
-                                hits.extend(course.classes);
-                            }
-                        }
-                        this.mission.search_hits = hits;
-                        this.status =
-                            format!("找到 {} 个教学班", this.mission.search_hits.len()).into();
-                    }
-                    Err(err) => this.status = err.into(),
-                }
-                cx.notify();
-            })
-            .ok();
+    fn open_quick_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
+        let host = cx.entity().downgrade();
+        let school = self.school.clone();
+        let session = self.session.clone();
+        let title = format!("{}  快速任务", kind.label());
+        let options = task_window_options(title, 560., 420., &mut *cx);
+        gpui_kit::open_window(options, &mut *cx, move |window, cx| {
+            cx.new(|cx| QuickView::new(kind, host, school, session, window, cx))
         })
         .detach();
     }
 
-    fn add_quick_class(&mut self, class: TeachingClass, cx: &mut Context<Self>) {
-        if class.id.trim().is_empty() {
-            self.status = "这个结果没有教学班编号, 请到求解页手工填写".into();
-            cx.notify();
-            return;
-        }
-        if self
-            .mission
-            .quick_rows
-            .iter()
-            .any(|node| node.teaching_class_id == class.id)
-        {
-            return;
-        }
-        let rank = (self.mission.quick_rows.len() + 1) as i32;
-        let group = if class.course_number.is_empty() {
-            class.id.clone()
-        } else {
-            class.course_number.clone()
-        };
-        self.mission.quick_rows.push(CourseNode {
-            teaching_class_id: class.id,
-            label: format!("[{}] {}", class.course_number, class.course_name),
-            group,
-            kind: self.mission.search_kind,
-            rank,
-            selected: class.chosen,
-            target: true,
-            x: 0.0,
-            y: 0.0,
-        });
-        cx.notify();
-    }
-}
-
-fn input(
-    window: &mut Window,
-    cx: &mut Context<AppView>,
-    placeholder: &'static str,
-) -> Entity<InputState> {
-    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-}
-
-fn kind_options() -> Vec<FilterOption> {
-    CourseKind::ALL
-        .into_iter()
-        .map(|kind| FilterOption {
-            code: kind.code().to_string(),
-            label: kind.short_label().to_string(),
+    fn open_solve_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
+        let host = cx.entity().downgrade();
+        let school = self.school.clone();
+        let session = self.session.clone();
+        let selected = self.selected.clone();
+        let timetable = self.timetable.clone();
+        let title = format!("{}  求解任务", kind.label());
+        let options = task_window_options(title, 1280., 820., &mut *cx);
+        gpui_kit::open_window(options, &mut *cx, move |window, cx| {
+            cx.new(|cx| {
+                SolveView::new(kind, host, school, session, selected, timetable, window, cx)
+            })
         })
-        .collect()
-}
-
-fn kind_from_code(code: &str) -> CourseKind {
-    CourseKind::ALL
-        .into_iter()
-        .find(|kind| kind.code() == code)
-        .unwrap_or(CourseKind::Recommend)
-}
-
-fn nonempty(value: &str, fallback: &str) -> String {
-    let value = value.trim();
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
+        .detach();
     }
 }
 
-fn parse_open_at(value: &str) -> Option<i64> {
+fn task_window_options(title: String, width: f32, height: f32, cx: &mut App) -> WindowOptions {
+    let mut options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(width), px(height)),
+            cx,
+        )),
+        ..gpui_kit::component::TitleBar::window_options()
+    };
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some(title.into());
+    }
+    options
+}
+
+pub(crate) fn parse_open_at(value: &str) -> Option<i64> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
-    if let Ok(stamp) = value.parse::<i64>() {
-        return Some(stamp);
+    if let Some((hour, minute)) = value.split_once(':') {
+        if !value.contains('-') && !value.contains(' ') {
+            let hour = hour.trim().parse::<i64>().ok()?;
+            let minute = minute.trim().parse::<i64>().ok()?;
+            if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+                return None;
+            }
+            let now = store::now_secs();
+            let day = now.div_euclid(86400) * 86400;
+            let mut target = day + hour * 3600 + minute * 60 - 8 * 3600;
+            if target <= now {
+                target += 86400;
+            }
+            return Some(target);
+        }
     }
-    let now = store::now_secs() + 8 * 3600;
-    let today = now - now % 86400;
-    if let Some((hour, minute)) = parse_hm(value) {
-        return Some(today + hour * 3600 + minute * 60 - 8 * 3600);
-    }
+    parse_datetime(value)
+}
+
+fn parse_datetime(value: &str) -> Option<i64> {
     let (date, time) = value.split_once(' ')?;
     let mut parts = date.split('-');
     let year = parts.next()?.parse::<i32>().ok()?;
     let month = parts.next()?.parse::<u32>().ok()?;
     let day = parts.next()?.parse::<u32>().ok()?;
-    let (hour, minute) = parse_hm(time)?;
-    Some(ymd_hms_to_unix(year, month, day, hour, minute) - 8 * 3600)
-}
-
-fn parse_hm(value: &str) -> Option<(i64, i64)> {
-    let (hour, minute) = value.split_once(':')?;
-    Some((hour.parse().ok()?, minute.parse().ok()?))
-}
-
-fn ymd_hms_to_unix(year: i32, month: u32, day: u32, hour: i64, minute: i64) -> i64 {
-    let mut days = 0i64;
-    for y in 1970..year {
-        days += if is_leap(y) { 366 } else { 365 };
+    let (hour, minute) = time.split_once(':')?;
+    let hour = hour.parse::<i64>().ok()?;
+    let minute = minute.parse::<i64>().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
     }
-    let mdays = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..month {
-        days += mdays[m as usize] as i64;
-        if m == 2 && is_leap(year) {
-            days += 1;
-        }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
     }
-    days += day as i64 - 1;
-    days * 86400 + hour * 3600 + minute * 60
+    let unix = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 - 8 * 3600;
+    Some(unix)
 }
 
-fn is_leap(year: i32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-fn empty_hint(text: &'static str) -> impl IntoElement {
-    div().text_color(rgb(HINT)).child(text)
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let mut year = year as i64;
+    let month = month as i64;
+    if month <= 2 {
+        year -= 1;
+    }
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }

@@ -6,7 +6,7 @@ pub use exec::{check_ready, execute};
 pub use model::{
     Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
 };
-pub use solver::{quick_topologies, solve};
+pub use solver::{parse_meetings, quick_topologies, simple_plan, solve};
 
 pub fn ready() -> bool {
     true

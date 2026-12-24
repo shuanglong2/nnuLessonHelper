@@ -15,6 +15,55 @@ pub struct CourseNode {
     pub x: f32,
     #[serde(default)]
     pub y: f32,
+    #[serde(default)]
+    pub course_number: String,
+    #[serde(default)]
+    pub day: u32,
+    #[serde(default)]
+    pub begin_section: u32,
+    #[serde(default)]
+    pub end_section: u32,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub slots: Vec<(u32, u32, u32)>,
+}
+
+impl Default for CourseNode {
+    fn default() -> Self {
+        Self {
+            teaching_class_id: String::new(),
+            label: String::new(),
+            group: String::new(),
+            kind: CourseKind::Recommend,
+            rank: 0,
+            selected: false,
+            target: false,
+            x: 0.0,
+            y: 0.0,
+            course_number: String::new(),
+            day: 0,
+            begin_section: 0,
+            end_section: 0,
+            full: false,
+            slots: Vec::new(),
+        }
+    }
+
+    pub fn meetings(&self) -> Vec<(u32, u32, u32)> {
+        if !self.slots.is_empty() {
+            return self.slots.clone();
+        }
+        if self.day != 0 && self.begin_section != 0 {
+            vec![(
+                self.day,
+                self.begin_section,
+                self.end_section.max(self.begin_section),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

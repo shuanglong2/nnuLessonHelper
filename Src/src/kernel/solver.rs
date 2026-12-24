@@ -71,6 +71,52 @@ struct Solver<'a> {
     start: Schedule,
 }
 
+pub fn simple_plan(name: &str, drop_id: Option<&str>, add_id: Option<&str>) -> Plan {
+    let drop_id = drop_id.map(str::trim).filter(|id| !id.is_empty());
+    let add_id = add_id.map(str::trim).filter(|id| !id.is_empty());
+    if drop_id.is_none() && add_id.is_none() {
+        return Plan::failed(name, "请至少勾选退课或选课", Topology::default());
+    }
+    if drop_id.is_some() && drop_id == add_id {
+        return Plan::failed(name, "退课和选课不能是同一个教学班", Topology::default());
+    }
+    let mut topology = Topology {
+        name: name.to_string(),
+        ..Topology::default()
+    };
+    if let Some(id) = drop_id {
+        topology.nodes.push(CourseNode {
+            teaching_class_id: id.to_string(),
+            label: id.to_string(),
+            group: id.to_string(),
+            selected: true,
+            target: false,
+            rank: 2,
+            ..CourseNode::default()
+        });
+        if add_id.is_none() {
+            topology.allow_empty.push(id.to_string());
+        }
+    }
+    if let Some(id) = add_id {
+        topology.nodes.push(CourseNode {
+            teaching_class_id: id.to_string(),
+            label: id.to_string(),
+            group: drop_id.unwrap_or(id).to_string(),
+            selected: false,
+            target: true,
+            rank: 1,
+            ..CourseNode::default()
+        });
+    }
+    if let (Some(from), Some(to)) = (drop_id, add_id) {
+        topology
+            .replace_edges
+            .push((from.to_string(), to.to_string()));
+    }
+    solve(&topology)
+}
+
 pub fn solve(topology: &Topology) -> Plan {
     let mut topology = topology.clone();
     normalize(&mut topology);
@@ -923,7 +969,11 @@ fn normalize(topology: &mut Topology) {
     for node in &mut topology.nodes {
         node.teaching_class_id = node.teaching_class_id.trim().to_string();
         if node.group.trim().is_empty() {
-            node.group = node.teaching_class_id.clone();
+            node.group = if node.course_number.trim().is_empty() {
+                node.teaching_class_id.clone()
+            } else {
+                node.course_number.trim().to_string()
+            };
         }
         if node.label.trim().is_empty() {
             node.label = node.teaching_class_id.clone();
@@ -932,6 +982,7 @@ fn normalize(topology: &mut Topology) {
     topology
         .nodes
         .retain(|node| !node.teaching_class_id.is_empty());
+    auto_time_conflicts(topology);
     if !topology.replace_edges.is_empty() {
         for (from, to) in topology.replace_edges.clone() {
             if let Some(node) = topology
@@ -1040,11 +1091,137 @@ fn union_parent(parent: &mut HashMap<String, String>, left: &str, right: &str) {
     }
 }
 
-fn group_of(node: &CourseNode) -> String {
-    if node.group.trim().is_empty() {
-        node.teaching_class_id.clone()
+fn auto_time_conflicts(topology: &mut Topology) {
+    let nodes = topology.nodes.clone();
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            if !time_overlap(&nodes[i], &nodes[j]) {
+                continue;
+            }
+            if group_of(&nodes[i]) == group_of(&nodes[j]) {
+                continue;
+            }
+            let left = nodes[i].teaching_class_id.clone();
+            let right = nodes[j].teaching_class_id.clone();
+            let exists = topology
+                .conflicts
+                .iter()
+                .any(|(a, b)| (a == &left && b == &right) || (a == &right && b == &left));
+            if !exists {
+                topology.conflicts.push((left, right));
+            }
+        }
+    }
+}
+
+fn time_overlap(left: &CourseNode, right: &CourseNode) -> bool {
+    for (day, begin, end) in left.meetings() {
+        for (other_day, other_begin, other_end) in right.meetings() {
+            if day != 0
+                && day == other_day
+                && begin != 0
+                && other_begin != 0
+                && begin <= other_end.max(other_begin)
+                && other_begin <= end.max(begin)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_meetings(place: &str) -> Vec<(u32, u32, u32)> {
+    let chars: Vec<char> = place.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((day, next)) = weekday_at(&chars, i) {
+            if let Some((begin, end, after)) = section_after(&chars, next) {
+                let item = (day, begin, end.max(begin));
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn weekday_at(chars: &[char], index: usize) -> Option<(u32, usize)> {
+    if chars.get(index) == Some(&'星') && chars.get(index + 1) == Some(&'期') {
+        return weekday_num(*chars.get(index + 2)?).map(|day| (day, index + 3));
+    }
+    if chars.get(index) == Some(&'周') {
+        return weekday_num(*chars.get(index + 1)?).map(|day| (day, index + 2));
+    }
+    None
+}
+
+fn weekday_num(ch: char) -> Option<u32> {
+    Some(match ch {
+        '一' => 1,
+        '二' => 2,
+        '三' => 3,
+        '四' => 4,
+        '五' => 5,
+        '六' => 6,
+        '日' | '天' => 7,
+        _ => return None,
+    })
+}
+
+fn section_after(chars: &[char], mut index: usize) -> Option<(u32, u32, usize)> {
+    while index < chars.len() && (chars[index].is_whitespace() || chars[index] == '第') {
+        index += 1;
+    }
+    let (begin, mut next) = take_u32(chars, index)?;
+    index = next;
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let end = if chars.get(index) == Some(&'-') || chars.get(index) == Some(&'－') {
+        index += 1;
+        while index < chars.len() && (chars[index].is_whitespace() || chars[index] == '第') {
+            index += 1;
+        }
+        let (end, after) = take_u32(chars, index)?;
+        next = after;
+        end
     } else {
+        begin
+    };
+    while next < chars.len() && chars[next].is_whitespace() {
+        next += 1;
+    }
+    if chars.get(next) == Some(&'节') {
+        next += 1;
+    }
+    Some((begin, end, next))
+}
+
+fn take_u32(chars: &[char], index: usize) -> Option<(u32, usize)> {
+    let mut next = index;
+    while next < chars.len() && chars[next].is_ascii_digit() {
+        next += 1;
+    }
+    if next == index {
+        return None;
+    }
+    let value: String = chars[index..next].iter().collect();
+    Some((value.parse().ok()?, next))
+}
+
+fn group_of(node: &CourseNode) -> String {
+    if !node.group.trim().is_empty() {
         node.group.trim().to_string()
+    } else if !node.course_number.trim().is_empty() {
+        node.course_number.trim().to_string()
+    } else {
+        node.teaching_class_id.clone()
     }
 }
 

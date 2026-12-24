@@ -113,7 +113,7 @@ pub(crate) struct AppView {
     expanded: Option<usize>,
     pub(crate) selected: Vec<VolunteerItem>,
     unsuccessful: Vec<UnsuccessfulItem>,
-    timetable: Vec<TimetableSlot>,
+    pub(crate) timetable: Vec<TimetableSlot>,
     unarranged: Vec<TimetableSlot>,
     timetable_week: u32,
     selected_slot: Option<usize>,
@@ -148,8 +148,8 @@ pub(crate) enum Nav {
     Manual(CourseKind),
     Query(QueryPage),
     Personal(PersonalPage),
-    Rush(RushPage),
-    Watch(WatchPage),
+    Rush,
+    Watch,
     Analyse(AnalysePage),
     Settings,
 }
@@ -166,20 +166,6 @@ enum PersonalPage {
     Selected,
     Unsuccessful,
     Timetable,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RushPage {
-    Quick,
-    Solve,
-    Queue,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WatchPage {
-    Quick,
-    Solve,
-    Queue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,26 +206,6 @@ impl PersonalPage {
             Self::Selected => "已选",
             Self::Unsuccessful => "落选",
             Self::Timetable => "课表",
-        }
-    }
-}
-
-impl RushPage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Quick => "快速",
-            Self::Solve => "求解",
-            Self::Queue => "列队",
-        }
-    }
-}
-
-impl WatchPage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Quick => "快速",
-            Self::Solve => "求解",
-            Self::Queue => "列队",
         }
     }
 }
@@ -580,9 +546,10 @@ impl AppView {
             Nav::Personal(PersonalPage::Timetable) => {
                 self.load_timetable(cx);
             }
-            Nav::Rush(_) | Nav::Watch(_) => {
+            Nav::Rush | Nav::Watch => {
                 self.refresh_mission();
                 self.reload_selected(cx);
+                self.load_timetable(cx);
             }
             _ => cx.notify(),
         }
@@ -1175,46 +1142,22 @@ impl AppView {
                                     }),
                                 ),
                         )
-                        .child(
-                            SidebarMenuItem::new("抢课")
-                                .id("rush")
-                                .icon(IconName::Play)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Rush(_)))
-                                .children([RushPage::Quick, RushPage::Solve, RushPage::Queue].map(
-                                    |page| {
-                                        self.leaf_item(
-                                            &format!("rush-{}", page.label()),
-                                            page.label(),
-                                            IconName::Play,
-                                            self.nav == Nav::Rush(page),
-                                            Nav::Rush(page),
-                                            entity.clone(),
-                                        )
-                                    },
-                                )),
-                        )
-                        .child(
-                            SidebarMenuItem::new("监视")
-                                .id("watch")
-                                .icon(IconName::Eye)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Watch(_)))
-                                .children(
-                                    [WatchPage::Quick, WatchPage::Solve, WatchPage::Queue].map(
-                                        |page| {
-                                            self.leaf_item(
-                                                &format!("watch-{}", page.label()),
-                                                page.label(),
-                                                IconName::Eye,
-                                                self.nav == Nav::Watch(page),
-                                                Nav::Watch(page),
-                                                entity.clone(),
-                                            )
-                                        },
-                                    ),
-                                ),
-                        )
+                        .child(self.leaf_item(
+                            "rush",
+                            "抢课",
+                            IconName::Play,
+                            self.nav == Nav::Rush,
+                            Nav::Rush,
+                            entity.clone(),
+                        ))
+                        .child(self.leaf_item(
+                            "watch",
+                            "监视",
+                            IconName::Eye,
+                            self.nav == Nav::Watch,
+                            Nav::Watch,
+                            entity.clone(),
+                        ))
                         .child(
                             SidebarMenuItem::new("分析")
                                 .id("analyse")
@@ -1296,8 +1239,10 @@ impl AppView {
                 self.unsuccessful_page().into_any_element()
             }
             Nav::Personal(PersonalPage::Timetable) => self.timetable_page(cx).into_any_element(),
-            Nav::Rush(page) => self.rush_page(page, cx),
-            Nav::Watch(page) => self.watch_page(page, cx),
+            Nav::Rush => self.queue_page(store::JobKind::Rush, cx).into_any_element(),
+            Nav::Watch => self
+                .queue_page(store::JobKind::Watch, cx)
+                .into_any_element(),
             Nav::Analyse(page) => self
                 .placeholder_page("分析", page.label(), analyse::note())
                 .into_any_element(),
