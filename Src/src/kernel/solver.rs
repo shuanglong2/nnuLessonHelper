@@ -131,6 +131,7 @@ pub fn quick_topologies(name_prefix: &str, rows: &[CourseNode]) -> Vec<Topology>
                     })
                     .collect(),
                 conflicts: Vec::new(),
+                replace_edges: Vec::new(),
                 bundles: vec![Bundle {
                     id: format!("qg_{group}"),
                     from: Vec::new(),
@@ -931,6 +932,27 @@ fn normalize(topology: &mut Topology) {
     topology
         .nodes
         .retain(|node| !node.teaching_class_id.is_empty());
+    if !topology.replace_edges.is_empty() {
+        for (from, to) in topology.replace_edges.clone() {
+            if let Some(node) = topology
+                .nodes
+                .iter_mut()
+                .find(|node| node.teaching_class_id == from)
+            {
+                node.selected = true;
+                node.target = false;
+            }
+            if let Some(node) = topology
+                .nodes
+                .iter_mut()
+                .find(|node| node.teaching_class_id == to)
+            {
+                node.selected = false;
+                node.target = true;
+            }
+        }
+        topology.bundles = bundles_from_edges(&topology.replace_edges);
+    }
     if topology.bundles.is_empty() {
         let from: Vec<String> = topology
             .nodes
@@ -951,6 +973,70 @@ fn normalize(topology: &mut Topology) {
                 to,
             });
         }
+    }
+}
+
+fn bundles_from_edges(edges: &[(String, String)]) -> Vec<Bundle> {
+    let mut parent: HashMap<String, String> = HashMap::new();
+    for (from, to) in edges {
+        if from.is_empty() || to.is_empty() || from == to {
+            continue;
+        }
+        parent.entry(from.clone()).or_insert_with(|| from.clone());
+        parent.entry(to.clone()).or_insert_with(|| to.clone());
+        union_parent(&mut parent, from, to);
+    }
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let ids: Vec<String> = parent.keys().cloned().collect();
+    for id in ids {
+        let root = find_parent(&mut parent, &id);
+        groups.entry(root).or_default().push(id);
+    }
+    let mut bundles = Vec::new();
+    for (index, members) in groups.into_values().enumerate() {
+        let set: HashSet<String> = members.into_iter().collect();
+        let mut from: Vec<String> = edges
+            .iter()
+            .filter(|(src, _)| set.contains(src))
+            .map(|(src, _)| src.clone())
+            .collect();
+        let mut to: Vec<String> = edges
+            .iter()
+            .filter(|(_, dst)| set.contains(dst))
+            .map(|(_, dst)| dst.clone())
+            .collect();
+        from.sort();
+        from.dedup();
+        to.sort();
+        to.dedup();
+        if from.is_empty() || to.is_empty() {
+            continue;
+        }
+        bundles.push(Bundle {
+            id: format!("b{}", index + 1),
+            from,
+            to,
+        });
+    }
+    bundles
+}
+
+fn find_parent(parent: &mut HashMap<String, String>, id: &str) -> String {
+    let current = parent.get(id).cloned().unwrap_or_else(|| id.to_string());
+    if current != id {
+        let root = find_parent(parent, &current);
+        parent.insert(id.to_string(), root.clone());
+        root
+    } else {
+        current
+    }
+}
+
+fn union_parent(parent: &mut HashMap<String, String>, left: &str, right: &str) {
+    let a = find_parent(parent, left);
+    let b = find_parent(parent, right);
+    if a != b {
+        parent.insert(b, a);
     }
 }
 

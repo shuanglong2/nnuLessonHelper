@@ -11,6 +11,10 @@ pub struct CourseNode {
     pub rank: i32,
     pub selected: bool,
     pub target: bool,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +29,8 @@ pub struct Topology {
     pub name: String,
     pub nodes: Vec<CourseNode>,
     pub conflicts: Vec<(String, String)>,
+    #[serde(default)]
+    pub replace_edges: Vec<(String, String)>,
     pub bundles: Vec<Bundle>,
     pub allow_empty: Vec<String>,
 }
