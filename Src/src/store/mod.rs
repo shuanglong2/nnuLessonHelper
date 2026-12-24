@@ -75,10 +75,6 @@ impl JobStatus {
     pub fn can_delete(self) -> bool {
         self != Self::Running
     }
-
-    pub fn finished(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,36 +208,6 @@ pub fn delete_job(id: &str) -> bool {
     conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])
         .ok()
         .is_some_and(|count| count > 0)
-}
-
-pub fn pause_jobs(kind: JobKind) -> usize {
-    let mut count = 0;
-    for job in list_jobs() {
-        if job.kind == kind && pause_job(&job.id) {
-            count += 1;
-        }
-    }
-    count
-}
-
-pub fn start_jobs(kind: JobKind) -> usize {
-    let mut count = 0;
-    for job in list_jobs() {
-        if job.kind == kind && start_job(&job.id) {
-            count += 1;
-        }
-    }
-    count
-}
-
-pub fn delete_finished(kind: JobKind) -> usize {
-    let mut count = 0;
-    for job in list_jobs() {
-        if job.kind == kind && job.status.finished() && delete_job(&job.id) {
-            count += 1;
-        }
-    }
-    count
 }
 
 pub fn now_secs() -> i64 {
