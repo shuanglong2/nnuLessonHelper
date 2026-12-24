@@ -51,6 +51,13 @@ pub fn cache_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Cache.db"))
 }
 
+pub fn auth_path() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("auth.json")))
+        .unwrap_or_else(|| PathBuf::from("auth.json"))
+}
+
 fn looks_like_root(path: &Path) -> bool {
     path.join("Res").join("cred.env").is_file()
         || path.join("Src").join("Cargo.toml").is_file()

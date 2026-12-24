@@ -13,6 +13,28 @@ const CHARSET: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU
 
 static STARTED: Mutex<bool> = Mutex::new(false);
 
+pub fn warmup(mut report: impl FnMut(f32, &str)) -> Result<(), String> {
+    report(8.0, "检查本地识别引擎");
+    if status_ok() {
+        report(100.0, "本地识别引擎已就绪");
+        return Ok(());
+    }
+    report(28.0, "正在启动本地 ddddocr");
+    start_server()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let started = Instant::now();
+    while Instant::now() < deadline {
+        let elapsed = started.elapsed().as_secs_f32() / 20.0;
+        report(28.0 + elapsed.min(1.0) * 64.0, "正在加载本地 ddddocr");
+        if status_ok() {
+            report(100.0, "本地识别引擎已就绪");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    Err("本地 ddddocr 没有在 127.0.0.1:8000 就绪".to_string())
+}
+
 pub fn recognize(image: &[u8]) -> Result<String, String> {
     ensure_server()?;
     let client = reqwest::blocking::Client::builder()
@@ -58,7 +80,7 @@ fn ensure_server() -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(300));
     }
-    Err("ddddocr 服务没有在 127.0.0.1:8000 就绪".to_string())
+    Err("本地 ddddocr 没有在 127.0.0.1:8000 就绪".to_string())
 }
 
 fn status_ok() -> bool {

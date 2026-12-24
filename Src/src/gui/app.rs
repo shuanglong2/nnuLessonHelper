@@ -1,16 +1,17 @@
-use std::fs;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable as _, TitleBar, label::Label,
-};
+use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -20,7 +21,7 @@ use crate::api::{
     Course, CourseKind, CoursePage, CourseQuery, School, Session, TeachingClass, TimetableSlot,
     UnsuccessfulItem, VolunteerItem, course_matches,
 };
-use crate::auth::{self, cred};
+use crate::auth::{self, ocr};
 use crate::kernel;
 use crate::paths;
 use crate::phase::{self, SelectPhase};
@@ -47,8 +48,10 @@ struct AppView {
     status: SharedString,
     busy: bool,
     loading_more: bool,
-    captcha: Option<SharedString>,
-    captcha_path: Option<std::path::PathBuf>,
+    remember_password: bool,
+    auto_login: bool,
+    boot_progress: f32,
+    pending_size: Option<Size<Pixels>>,
     school: Option<School>,
     session: Option<Session>,
     page: Page,
@@ -71,8 +74,21 @@ struct AppView {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Boot,
     Login,
     Shell,
+}
+
+enum BootEvent {
+    Progress(f32, String),
+    LoggedIn {
+        school: School,
+        session: Session,
+        selected: Vec<VolunteerItem>,
+        online: String,
+    },
+    NeedLogin(String),
+    Failed(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,43 +206,34 @@ impl AnalysePage {
 
 impl AppView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let loaded = cred::load(&paths::cred_path()).ok();
+        let saved = auth::store::load();
         let username = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("用户名 (学号)");
-            if let Some(cred) = &loaded {
-                state = state.default_value(cred.username.clone());
+            let mut state = InputState::new(window, cx).placeholder("学号");
+            if !saved.username.is_empty() {
+                state = state.default_value(saved.username.clone());
             }
             state
         });
-        let password = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("密码").masked(true);
-            if let Some(cred) = &loaded {
-                state = state.default_value(cred.password.clone());
-            }
-            state
-        });
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索课程"));
         let query_name = cx.new(|cx| InputState::new(window, cx).placeholder("课程名称或课号"));
         let query_teacher = cx.new(|cx| InputState::new(window, cx).placeholder("老师姓名"));
-        let status = if loaded.is_some() {
-            "已填入 Res/cred.env, 点击登录"
-        } else {
-            "没有读到 Res/cred.env"
-        };
         Self {
             username,
             password,
             search,
             query_name,
             query_teacher,
-            status: status.into(),
+            status: "正在初始化".into(),
             busy: false,
             loading_more: false,
-            captcha: None,
-            captcha_path: None,
+            remember_password: saved.remember_password,
+            auto_login: saved.auto_login,
+            boot_progress: 0.0,
+            pending_size: None,
             school: None,
             session: None,
-            page: Page::Login,
+            page: Page::Boot,
             nav: Nav::Home,
             kind: CourseKind::Recommend,
             query: CourseQuery {
@@ -260,6 +267,134 @@ impl AppView {
             .unwrap_or(SelectPhase::Preselect)
     }
 
+    fn start_boot(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.page = Page::Boot;
+        self.boot_progress = 8.0;
+        self.status = "正在初始化".into();
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let progress = tx.clone();
+            if let Err(err) = ocr::warmup(|value, text| {
+                let _ = progress.send(BootEvent::Progress(12.0 + value * 0.5, text.to_string()));
+            }) {
+                let _ = tx.send(BootEvent::Failed(err));
+                return;
+            }
+            let _ = tx.send(BootEvent::Progress(68.0, "读取本地登录凭据".to_string()));
+            let saved = auth::store::load();
+            if saved.has_session() {
+                let _ = tx.send(BootEvent::Progress(
+                    78.0,
+                    "正在用已保存的会话登录".to_string(),
+                ));
+            } else if saved.has_password() {
+                let _ = tx.send(BootEvent::Progress(
+                    78.0,
+                    "正在用已保存的账号登录".to_string(),
+                ));
+            } else {
+                let _ = tx.send(BootEvent::Progress(90.0, "需要手动登录".to_string()));
+            }
+            match auth::resume() {
+                Ok((school, session)) => {
+                    let selected = phase::selected(&school, &session.student, &session.token)
+                        .unwrap_or_default();
+                    let online = school.online_users().unwrap_or_else(|_| "--".to_string());
+                    let _ = tx.send(BootEvent::Progress(100.0, "登录成功".to_string()));
+                    let _ = tx.send(BootEvent::LoggedIn {
+                        school,
+                        session,
+                        selected,
+                        online,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BootEvent::NeedLogin(err));
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut done = false;
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        BootEvent::Progress(value, text) => {
+                            this.update(cx, |this, cx| {
+                                this.boot_progress = value;
+                                this.status = text.into();
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                        BootEvent::LoggedIn {
+                            school,
+                            session,
+                            selected,
+                            online,
+                        } => {
+                            this.update(cx, |this, cx| {
+                                this.busy = false;
+                                this.boot_progress = 100.0;
+                                this.accept_session(school, session, selected, online, 0);
+                                cx.notify();
+                            })
+                            .ok();
+                            done = true;
+                        }
+                        BootEvent::NeedLogin(err) | BootEvent::Failed(err) => {
+                            this.update(cx, |this, cx| {
+                                this.busy = false;
+                                this.boot_progress = 100.0;
+                                this.status = if err == "请登录" {
+                                    "请登录".into()
+                                } else {
+                                    err.into()
+                                };
+                                this.page = Page::Login;
+                                this.pending_size = Some(size(px(460.), px(520.)));
+                                cx.notify();
+                            })
+                            .ok();
+                            done = true;
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn accept_session(
+        &mut self,
+        school: School,
+        session: Session,
+        selected: Vec<VolunteerItem>,
+        online: String,
+        latency: u128,
+    ) {
+        let phase = SelectPhase::of(&session.student);
+        self.status = format!("已登录 {}  {}", session.student.batch_name, phase.label()).into();
+        self.school = Some(school);
+        self.session = Some(session);
+        self.selected = selected;
+        self.online_users = online;
+        self.latency_ms = Some(latency);
+        self.nav = Nav::Home;
+        self.page = Page::Shell;
+        self.pending_size = Some(size(px(1480.), px(900.)));
+    }
+
     fn login(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -271,6 +406,8 @@ impl AppView {
             cx.notify();
             return;
         }
+        let remember_password = self.remember_password;
+        let auto_login = self.auto_login;
         self.busy = true;
         self.status = "正在识别验证码并登录...".into();
         cx.notify();
@@ -280,6 +417,14 @@ impl AppView {
                     let started = Instant::now();
                     let school = auth::connect()?;
                     let session = auth::login(&school, username.trim(), &password)?;
+                    auth::store::persist_login(
+                        username.trim(),
+                        &password,
+                        remember_password,
+                        auto_login,
+                        &school,
+                        &session,
+                    )?;
                     let selected = phase::selected(&school, &session.student, &session.token)
                         .unwrap_or_default();
                     let online = school.online_users().unwrap_or_else(|_| "--".to_string());
@@ -296,57 +441,7 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok((school, session, selected, online, latency)) => {
-                        let phase = SelectPhase::of(&session.student);
-                        this.status =
-                            format!("已登录 {}  {}", session.student.batch_name, phase.label())
-                                .into();
-                        this.school = Some(school);
-                        this.session = Some(session);
-                        this.selected = selected;
-                        this.online_users = online;
-                        this.latency_ms = Some(latency);
-                        this.nav = Nav::Home;
-                        this.page = Page::Shell;
-                    }
-                    Err(err) => this.status = err.into(),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn refresh_captcha(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.status = "正在刷新验证码...".into();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let school = auth::connect()?;
-                    school.captcha()
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok(captcha) => {
-                        let path = paths::captcha_cache_path();
-                        if let Some(parent) = path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        match fs::write(&path, &captcha.image) {
-                            Ok(()) => {
-                                this.captcha_path = Some(path);
-                                this.captcha = Some(captcha.text.into());
-                                this.status = "验证码已刷新, 登录时会重新识别".into();
-                            }
-                            Err(err) => this.status = format!("保存验证码失败: {err}").into(),
-                        }
+                        this.accept_session(school, session, selected, online, latency);
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -761,6 +856,7 @@ impl AppView {
         self.page = Page::Login;
         self.nav = Nav::Home;
         self.status = "已退出".into();
+        self.pending_size = Some(size(px(460.), px(520.)));
         cx.notify();
     }
 
@@ -770,8 +866,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn login_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let captcha = self.captcha_path.clone();
+    fn boot_page(&self) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -780,42 +875,72 @@ impl AppView {
             .justify_center()
             .bg(rgb(BG))
             .child(
-                GroupBox::new().fill().title("登录").w(px(420.)).child(
+                div()
+                    .w(px(360.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_color(rgb(TEXT)).child("正在初始化"))
+                    .child(div().text_color(rgb(HINT)).child(self.status.clone()))
+                    .child(Progress::new("boot-progress").value(self.boot_progress))
+                    .child(
+                        div()
+                            .text_color(rgb(HINT))
+                            .child(format!("{}%", self.boot_progress.round() as i32)),
+                    ),
+            )
+    }
+
+    fn login_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG))
+            .child(
+                GroupBox::new().fill().w(px(380.)).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .child(div().text_color(rgb(TEXT)).child("登录"))
                         .child(Input::new(&self.username))
                         .child(
                             Input::new(&self.password)
                                 .content_type(InputContentType::Password)
                                 .mask_toggle(),
                         )
-                        .when_some(captcha, |this, path| {
-                            this.child(img(path).id("captcha").w(px(140.)).h(px(48.)))
-                        })
-                        .when_some(self.captcha.clone(), |this, text| {
-                            this.child(Label::new(format!("预览识别: {text}")))
-                        })
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap_4()
                                 .child(
-                                    Button::new("login")
-                                        .primary()
-                                        .label(if self.busy { "请稍候" } else { "登录" })
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
+                                    Checkbox::new("remember-password")
+                                        .label("记住密码")
+                                        .checked(self.remember_password)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.remember_password = *checked;
+                                            cx.notify();
+                                        })),
                                 )
                                 .child(
-                                    Button::new("captcha")
-                                        .label("刷新验证码")
-                                        .disabled(self.busy)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.refresh_captcha(cx)),
-                                        ),
+                                    Checkbox::new("auto-login")
+                                        .label("自动登录")
+                                        .checked(self.auto_login)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.auto_login = *checked;
+                                            cx.notify();
+                                        })),
                                 ),
+                        )
+                        .child(
+                            Button::new("login")
+                                .primary()
+                                .label(if self.busy { "请稍候" } else { "登录" })
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
                         )
                         .child(div().text_color(rgb(HINT)).child(self.status.clone())),
                 ),
@@ -2159,8 +2284,12 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(next) = self.pending_size.take() {
+            window.resize(next);
+        }
         let body = match self.page {
+            Page::Boot => self.boot_page().into_any_element(),
             Page::Login => self.login_page(cx).into_any_element(),
             Page::Shell => self.shell(cx).into_any_element(),
         };
@@ -2181,11 +2310,15 @@ pub fn run() {
         init(cx);
         theme::apply_dracula(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1480.), px(900.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(280.)), cx)),
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
-            cx.new(|cx| AppView::new(window, cx))
+            cx.new(|cx| {
+                let mut view = AppView::new(window, cx);
+                view.start_boot(cx);
+                view
+            })
         })
         .detach_and_log_err(cx);
     });

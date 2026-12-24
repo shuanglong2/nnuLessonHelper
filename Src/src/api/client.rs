@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
 
 use crate::auth::{des, ocr};
@@ -10,9 +12,68 @@ use crate::phase::SelectPhase;
 const BASE: &str = "https://xsxk.nnu.edu.cn/xsxkapp";
 const PAGE_SIZE: u32 = 10;
 
+#[derive(Clone, Default)]
+struct CookieJar {
+    pairs: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl CookieJar {
+    fn header(&self) -> String {
+        let pairs = self.pairs.lock().unwrap_or_else(|err| err.into_inner());
+        pairs
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn absorb(&self, response: &Response) {
+        let mut pairs = self.pairs.lock().unwrap_or_else(|err| err.into_inner());
+        for value in response.headers().get_all(SET_COOKIE) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let Some(pair) = text.split(';').next() else {
+                continue;
+            };
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            pairs.insert(name.to_string(), value.trim().to_string());
+        }
+    }
+
+    fn import(&self, header: &str) {
+        let mut pairs = self.pairs.lock().unwrap_or_else(|err| err.into_inner());
+        pairs.clear();
+        for part in header.split(';') {
+            let Some((name, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            pairs.insert(name.to_string(), value.trim().to_string());
+        }
+    }
+
+    fn clear(&self) {
+        self.pairs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct School {
     http: Client,
+    jar: CookieJar,
 }
 
 #[derive(Clone, Debug)]
@@ -265,23 +326,42 @@ impl School {
             ),
         );
         let http = Client::builder()
-            .cookie_store(true)
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|err| format!("创建选课客户端失败: {err}"))?;
-        let school = Self { http };
+        let school = Self {
+            http,
+            jar: CookieJar::default(),
+        };
         school.open_index()?;
         Ok(school)
     }
 
+    pub fn cookie_header(&self) -> String {
+        self.jar.header()
+    }
+
+    fn send(&self, mut request: RequestBuilder) -> Result<Response, reqwest::Error> {
+        let cookies = self.jar.header();
+        if !cookies.is_empty()
+            && let Ok(value) = HeaderValue::from_str(&cookies)
+        {
+            request = request.header(COOKIE, value);
+        }
+        let response = request.send()?;
+        self.jar.absorb(&response);
+        Ok(response)
+    }
+
     pub fn open_index(&self) -> Result<(), String> {
-        self.http
-            .get(format!("{BASE}/sys/xsxkapp/*default/index.do"))
-            .send()
-            .and_then(|response| response.error_for_status())
-            .map(|_| ())
-            .map_err(|err| format!("打开选课首页失败: {err}"))
+        self.send(
+            self.http
+                .get(format!("{BASE}/sys/xsxkapp/*default/index.do")),
+        )
+        .and_then(|response| response.error_for_status())
+        .map(|_| ())
+        .map_err(|err| format!("打开选课首页失败: {err}"))
     }
 
     pub fn captcha(&self) -> Result<Captcha, String> {
@@ -301,11 +381,9 @@ impl School {
             .ok_or("验证码没有 token")?
             .to_string();
         let image = self
-            .http
-            .get(format!(
+            .send(self.http.get(format!(
                 "{BASE}/sys/xsxkapp/student/vcode/image.do?vtoken={token}"
-            ))
-            .send()
+            )))
             .and_then(|response| response.error_for_status())
             .and_then(|response| response.bytes())
             .map(|bytes| bytes.to_vec())
@@ -315,10 +393,38 @@ impl School {
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<Session, String> {
+        self.login_inner(username, password, false)
+    }
+
+    pub fn login_saved(&self, username: &str, encrypted_password: &str) -> Result<Session, String> {
+        self.login_inner(username, encrypted_password, true)
+    }
+
+    pub fn restore(&self, username: &str, token: &str, cookies: &str) -> Result<Session, String> {
+        if username.trim().is_empty() || token.trim().is_empty() || cookies.trim().is_empty() {
+            return Err("保存的登录信息不足".to_string());
+        }
+        self.jar.import(cookies);
+        let student = self.student(username.trim(), token.trim())?;
+        self.enter_elective(&student, token.trim())?;
+        Ok(Session {
+            token: token.trim().to_string(),
+            student,
+        })
+    }
+
+    fn login_inner(
+        &self,
+        username: &str,
+        password: &str,
+        already_encrypted: bool,
+    ) -> Result<Session, String> {
+        self.jar.clear();
+        self.open_index()?;
         let mut last = "登录失败".to_string();
         for _ in 0..6 {
             let captcha = self.captcha()?;
-            match self.submit(username, password, &captcha) {
+            match self.submit(username, password, &captcha, already_encrypted) {
                 Ok(session) => return Ok(session),
                 Err(err) if err == "验证码不正确" || err.contains("登录响应无法解析") =>
                 {
@@ -331,22 +437,29 @@ impl School {
         Err(last)
     }
 
-    fn submit(&self, username: &str, password: &str, captcha: &Captcha) -> Result<Session, String> {
-        let login_pwd = des::encrypt_password(password);
+    fn submit(
+        &self,
+        username: &str,
+        password: &str,
+        captcha: &Captcha,
+        already_encrypted: bool,
+    ) -> Result<Session, String> {
+        let login_pwd = if already_encrypted {
+            password.to_string()
+        } else {
+            des::encrypt_password(password)
+        };
         let url = format!(
             "{BASE}/sys/xsxkapp/student/check/login.do?timestrap={}",
             now_ms()
         );
         let response = self
-            .http
-            .get(url)
-            .query(&[
+            .send(self.http.get(url).query(&[
                 ("loginName", username),
                 ("loginPwd", login_pwd.as_str()),
                 ("verifyCode", captcha.text.as_str()),
                 ("vtoken", captcha.token.as_str()),
-            ])
-            .send()
+            ]))
             .map_err(|err| format!("登录请求失败: {err}"))?;
         let value: Value = response
             .json()
@@ -417,10 +530,7 @@ impl School {
     fn enter_elective(&self, student: &Student, token: &str) -> Result<(), String> {
         let page = SelectPhase::of(student).entry_page();
         let url = format!("{BASE}/sys/xsxkapp/*default/{page}?token={token}");
-        self.http
-            .get(url)
-            .header("token", token)
-            .send()
+        self.send(self.http.get(url).header("token", token))
             .and_then(|response| response.error_for_status())
             .map(|_| ())
             .map_err(|err| format!("进入选课页失败: {err}"))
@@ -458,14 +568,15 @@ impl School {
             form.push(("electiveBatchCode", student.batch_code.clone()));
         }
         let value = self
-            .http
-            .post(format!(
-                "{BASE}/sys/xsxkapp/elective/{}",
-                query.kind.endpoint()
-            ))
-            .header("token", token)
-            .form(&form)
-            .send()
+            .send(
+                self.http
+                    .post(format!(
+                        "{BASE}/sys/xsxkapp/elective/{}",
+                        query.kind.endpoint()
+                    ))
+                    .header("token", token)
+                    .form(&form),
+            )
             .and_then(|response| response.json::<Value>())
             .map_err(|err| format!("读取课程失败: {err}"))?;
         if value["code"].as_str() != Some("1") {
@@ -547,14 +658,10 @@ impl School {
             now_ms()
         );
         let value: Value = self
-            .http
-            .get(url)
-            .header("token", token)
-            .query(&[
+            .send(self.http.get(url).header("token", token).query(&[
                 ("studentCode", student.number.as_str()),
                 ("electiveBatchCode", student.batch_code.as_str()),
-            ])
-            .send()
+            ]))
             .and_then(|response| response.json())
             .map_err(|err| format!("读取已选志愿失败: {err}"))?;
         if value["code"].as_str() != Some("1") {
@@ -606,14 +713,10 @@ impl School {
             now_ms()
         );
         let value: Value = self
-            .http
-            .get(url)
-            .header("token", token)
-            .query(&[
+            .send(self.http.get(url).header("token", token).query(&[
                 ("studentCode", student.number.as_str()),
                 ("electiveBatchCode", student.batch_code.as_str()),
-            ])
-            .send()
+            ]))
             .and_then(|response| response.json())
             .map_err(|err| format!("读取课表失败: {err}"))?;
         if value["code"].as_str() != Some("1") {
@@ -645,11 +748,12 @@ impl School {
             }
         });
         let value = self
-            .http
-            .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-            .header("token", token)
-            .form(&[("addParam", add.to_string())])
-            .send()
+            .send(
+                self.http
+                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                    .header("token", token)
+                    .form(&[("addParam", add.to_string())]),
+            )
             .and_then(|response| response.json::<Value>())
             .map_err(|err| format!("提交志愿失败: {err}"))?;
         self.finish_operate(student, token, &value, ok)
@@ -676,11 +780,12 @@ impl School {
             now_ms()
         );
         let value: Value = self
-            .http
-            .get(url)
-            .header("token", token)
-            .query(&[("deleteParam", delete.to_string())])
-            .send()
+            .send(
+                self.http
+                    .get(url)
+                    .header("token", token)
+                    .query(&[("deleteParam", delete.to_string())]),
+            )
             .and_then(|response| response.json())
             .map_err(|err| format!("退选失败: {err}"))?;
         self.finish_operate(student, token, &value, ok)
@@ -698,11 +803,12 @@ impl School {
         }
         for _ in 0..10 {
             let status = self
-                .http
-                .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
-                .header("token", token)
-                .form(&[("studentCode", student.number.as_str())])
-                .send()
+                .send(
+                    self.http
+                        .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
+                        .header("token", token)
+                        .form(&[("studentCode", student.number.as_str())]),
+                )
                 .and_then(|response| response.json::<Value>())
                 .map_err(|err| format!("查询处理进度失败: {err}"))?;
             match status["code"].as_str() {
@@ -744,8 +850,7 @@ impl School {
         if let Some(token) = token {
             request = request.header("token", token);
         }
-        request
-            .send()
+        self.send(request)
             .and_then(|response| response.error_for_status())
             .and_then(|response| response.json())
             .map_err(|err| format!("请求 {url} 失败: {err}"))
