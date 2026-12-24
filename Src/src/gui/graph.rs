@@ -538,6 +538,7 @@ impl AppView {
 
     fn graph_search_hits(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
+            .id("graph-hits")
             .flex()
             .flex_col()
             .gap_1()
@@ -819,12 +820,13 @@ impl AppView {
             .parse::<i32>()
             .unwrap_or(0)
             .max(0);
+        let kind = self.mission.kind;
         if let Some(node) = self.node_mut(&old_id) {
             node.teaching_class_id = new_id.clone();
             node.label = label;
             node.group = group;
             node.rank = rank;
-            node.kind = self.mission.kind;
+            node.kind = kind;
         }
         if new_id != old_id {
             for (a, b) in &mut self.mission.topology.conflicts {
