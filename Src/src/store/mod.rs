@@ -38,6 +38,7 @@ pub enum JobStatus {
     Queued,
     Waiting,
     Running,
+    Paused,
     Succeeded,
     Failed,
     Cancelled,
@@ -49,6 +50,7 @@ impl JobStatus {
             Self::Queued => "排队",
             Self::Waiting => "等待",
             Self::Running => "执行中",
+            Self::Paused => "暂停",
             Self::Succeeded => "完成",
             Self::Failed => "失败",
             Self::Cancelled => "取消",
@@ -57,6 +59,25 @@ impl JobStatus {
 
     pub fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Waiting | Self::Running)
+    }
+
+    pub fn can_pause(self) -> bool {
+        matches!(self, Self::Queued | Self::Waiting)
+    }
+
+    pub fn can_start(self) -> bool {
+        matches!(
+            self,
+            Self::Paused | Self::Failed | Self::Cancelled | Self::Succeeded
+        )
+    }
+
+    pub fn can_delete(self) -> bool {
+        self != Self::Running
+    }
+
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -119,6 +140,18 @@ pub fn list_jobs() -> Vec<Job> {
         .collect()
 }
 
+pub fn get_job(id: &str) -> Option<Job> {
+    let conn = open().ok()?;
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM jobs WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
 pub fn put_job(job: &Job) {
     let Ok(conn) = open() else {
         return;
@@ -140,15 +173,75 @@ pub fn active_job_count() -> usize {
         .count()
 }
 
-pub fn cancel_job(id: &str) {
-    let mut jobs = list_jobs();
-    if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
-        if job.status.active() && job.status != JobStatus::Running {
-            job.status = JobStatus::Cancelled;
-            job.message = "已取消".to_string();
-            put_job(job);
+pub fn pause_job(id: &str) -> bool {
+    let Some(mut job) = get_job(id) else {
+        return false;
+    };
+    if !job.status.can_pause() {
+        return false;
+    }
+    job.status = JobStatus::Paused;
+    job.message = "已暂停".to_string();
+    put_job(&job);
+    true
+}
+
+pub fn start_job(id: &str) -> bool {
+    let Some(mut job) = get_job(id) else {
+        return false;
+    };
+    if !job.status.can_start() {
+        return false;
+    }
+    job.status = JobStatus::Queued;
+    job.message = "已启动, 等待 Daemon 执行".to_string();
+    put_job(&job);
+    true
+}
+
+pub fn delete_job(id: &str) -> bool {
+    let Some(job) = get_job(id) else {
+        return false;
+    };
+    if !job.status.can_delete() {
+        return false;
+    }
+    let Ok(conn) = open() else {
+        return false;
+    };
+    conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])
+        .ok()
+        .is_some_and(|count| count > 0)
+}
+
+pub fn pause_jobs(kind: JobKind) -> usize {
+    let mut count = 0;
+    for job in list_jobs() {
+        if job.kind == kind && pause_job(&job.id) {
+            count += 1;
         }
     }
+    count
+}
+
+pub fn start_jobs(kind: JobKind) -> usize {
+    let mut count = 0;
+    for job in list_jobs() {
+        if job.kind == kind && start_job(&job.id) {
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn delete_finished(kind: JobKind) -> usize {
+    let mut count = 0;
+    for job in list_jobs() {
+        if job.kind == kind && job.status.finished() && delete_job(&job.id) {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub fn now_secs() -> i64 {

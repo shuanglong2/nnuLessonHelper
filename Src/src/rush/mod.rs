@@ -53,14 +53,19 @@ pub fn tick(school: &School, session: &Session) {
     let mut jobs = store::list_jobs();
     jobs.sort_by_key(|job| job.created_at);
     for mut job in jobs {
+        if let Some(fresh) = store::get_job(&job.id) {
+            job = fresh;
+        } else {
+            continue;
+        }
         if !job.status.active() || job.status == JobStatus::Running {
             continue;
         }
         if let Some(open_at) = job.open_at {
             if now + 5 < open_at {
-                job.status = JobStatus::Waiting;
-                job.message = "等待开放, 将在开放前 5 秒开始".to_string();
-                store::put_job(&job);
+                if !mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始") {
+                    continue;
+                }
                 continue;
             }
         }
@@ -73,21 +78,24 @@ pub fn tick(school: &School, session: &Session) {
                 spec.require_capacity,
                 spec.require_conflict,
             ) {
-                job.status = JobStatus::Waiting;
-                job.message = err;
-                store::put_job(&job);
+                mark_waiting(&mut job, &err);
                 continue;
             }
         } else if let Err(err) = kernel::check_ready(school, session, &job.plan, true, false) {
             if !session.student.can_select || err.contains("尚未开放") || err.contains("已满")
             {
-                job.status = JobStatus::Waiting;
-                job.message = err;
-                store::put_job(&job);
+                mark_waiting(&mut job, &err);
                 continue;
             }
         }
 
+        let Some(fresh) = store::get_job(&job.id) else {
+            continue;
+        };
+        if !matches!(fresh.status, JobStatus::Queued | JobStatus::Waiting) {
+            continue;
+        }
+        job = fresh;
         job.status = JobStatus::Running;
         job.message = "Kernel 正在执行".to_string();
         store::put_job(&job);
@@ -155,6 +163,19 @@ pub fn start_daemon() -> Result<(), String> {
 
 pub fn stop_daemon() {
     let _ = fs::write(paths::daemon_stop_path(), b"stop");
+}
+
+fn mark_waiting(job: &mut Job, message: &str) -> bool {
+    let Some(fresh) = store::get_job(&job.id) else {
+        return false;
+    };
+    if !matches!(fresh.status, JobStatus::Queued | JobStatus::Waiting) {
+        return false;
+    }
+    job.status = JobStatus::Waiting;
+    job.message = message.to_string();
+    store::put_job(job);
+    true
 }
 
 fn recover_interrupted() {

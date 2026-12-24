@@ -8,7 +8,7 @@ use super::app::{AppView, HINT, LINE, TEXT};
 use super::graph::SolveView;
 use super::quick::QuickView;
 use crate::rush;
-use crate::store::{self, JobKind, JobStatus};
+use crate::store::{self, Job, JobKind, JobStatus};
 
 pub struct MissionUi {
     pub jobs: Vec<store::Job>,
@@ -48,45 +48,7 @@ impl AppView {
             );
         }
         for job in jobs {
-            let id = job.id.clone();
-            let mut card = div()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(rgb(LINE))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .child(div().text_color(rgb(TEXT)).child(job.name.clone()))
-                        .child(Tag::secondary().child(job.status.label())),
-                )
-                .child(div().text_color(rgb(HINT)).child(job.message.clone()))
-                .child(
-                    div()
-                        .text_color(rgb(HINT))
-                        .child(format!("目标 [{}]", job.plan.target.join(", "))),
-                );
-            for line in job.log.iter().rev().take(4).rev() {
-                card = card.child(div().text_color(rgb(TEXT)).child(line.clone()));
-            }
-            if job.status.active() && job.status != JobStatus::Running {
-                card = card.child(
-                    Button::new(SharedString::from(format!("cancel-{id}")))
-                        .small()
-                        .danger()
-                        .label("取消")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            store::cancel_job(&id);
-                            this.refresh_mission();
-                            cx.notify();
-                        })),
-                );
-            }
-            list = list.child(card);
+            list = list.child(Self::job_card(job, cx));
         }
 
         div()
@@ -168,6 +130,57 @@ impl AppView {
                                             }),
                                         ),
                                     )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "queue-pause-all-{}",
+                                            kind.label()
+                                        )))
+                                        .label("全部暂停")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let count = store::pause_jobs(kind);
+                                                this.status =
+                                                    format!("已暂停 {count} 个任务").into();
+                                                this.refresh_mission();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "queue-start-all-{}",
+                                            kind.label()
+                                        )))
+                                        .label("全部启动")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let count = store::start_jobs(kind);
+                                                if count > 0 {
+                                                    let _ = rush::start_daemon();
+                                                }
+                                                this.status =
+                                                    format!("已启动 {count} 个任务").into();
+                                                this.refresh_mission();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "queue-clear-{}",
+                                            kind.label()
+                                        )))
+                                        .label("清除已结束")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let count = store::delete_finished(kind);
+                                                this.status =
+                                                    format!("已删除 {count} 个已结束任务").into();
+                                                this.refresh_mission();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
                                     .child(Button::new("queue-refresh").label("刷新").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.refresh_mission();
@@ -179,6 +192,102 @@ impl AppView {
             )
             .child(list)
             .child(div().text_color(rgb(HINT)).child(self.status.clone()))
+    }
+
+    fn job_card(job: Job, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = job.id.clone();
+        let pause_id = id.clone();
+        let start_id = id.clone();
+        let delete_id = id.clone();
+        let mut card = div()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(div().text_color(rgb(TEXT)).child(job.name.clone()))
+                    .child(status_tag(job.status)),
+            )
+            .child(div().text_color(rgb(HINT)).child(job.message.clone()))
+            .child(
+                div()
+                    .text_color(rgb(HINT))
+                    .child(format!("目标 [{}]", job.plan.target.join(", "))),
+            )
+            .child(
+                div()
+                    .text_color(rgb(HINT))
+                    .child(open_at_label(job.open_at)),
+            );
+        for line in job.log.iter().rev().take(4).rev() {
+            card = card.child(div().text_color(rgb(TEXT)).child(line.clone()));
+        }
+        if job.status == JobStatus::Running {
+            card = card.child(
+                div()
+                    .text_color(rgb(HINT))
+                    .child("执行中不能暂停或删除, 等本轮结束后再管理"),
+            );
+        }
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if job.status.can_pause() {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("pause-{id}")))
+                    .small()
+                    .label("暂停")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if store::pause_job(&pause_id) {
+                            this.status = "任务已暂停".into();
+                        } else {
+                            this.status = "当前状态不能暂停".into();
+                        }
+                        this.refresh_mission();
+                        cx.notify();
+                    })),
+            );
+        }
+        if job.status.can_start() {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("start-{id}")))
+                    .small()
+                    .primary()
+                    .label("启动")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if store::start_job(&start_id) {
+                            let _ = rush::start_daemon();
+                            this.status = "任务已启动".into();
+                        } else {
+                            this.status = "当前状态不能启动".into();
+                        }
+                        this.refresh_mission();
+                        cx.notify();
+                    })),
+            );
+        }
+        if job.status.can_delete() {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("delete-{id}")))
+                    .small()
+                    .danger()
+                    .label("删除")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if store::delete_job(&delete_id) {
+                            this.status = "任务已删除".into();
+                        } else {
+                            this.status = "执行中的任务不能删除".into();
+                        }
+                        this.refresh_mission();
+                        cx.notify();
+                    })),
+            );
+        }
+        card.child(actions)
     }
 
     fn open_quick_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
@@ -208,6 +317,44 @@ impl AppView {
         })
         .detach();
     }
+}
+
+fn status_tag(status: JobStatus) -> Tag {
+    match status {
+        JobStatus::Queued | JobStatus::Waiting => Tag::info().child(status.label()),
+        JobStatus::Running => Tag::primary().child(status.label()),
+        JobStatus::Paused => Tag::warning().child(status.label()),
+        JobStatus::Succeeded => Tag::success().child(status.label()),
+        JobStatus::Failed => Tag::danger().child(status.label()),
+        JobStatus::Cancelled => Tag::secondary().child(status.label()),
+    }
+}
+
+fn open_at_label(open_at: Option<i64>) -> String {
+    let Some(stamp) = open_at else {
+        return "开放时刻: 立即".to_string();
+    };
+    let local = stamp + 8 * 3600;
+    let days = local.div_euclid(86400);
+    let tod = local.rem_euclid(86400);
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("开放时刻: {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m as u32, d as u32)
 }
 
 fn task_window_options(title: String, width: f32, height: f32, cx: &mut App) -> WindowOptions {
