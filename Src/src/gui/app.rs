@@ -1297,6 +1297,12 @@ impl AppView {
                         .child(student.college.clone())
                         .child(student.department.clone())
                         .child(student.batch_name.clone())
+                        .when(!student.begin_time.is_empty(), |this| {
+                            this.child(format!("开放 {}", student.begin_time))
+                        })
+                        .when(!student.end_time.is_empty(), |this| {
+                            this.child(format!("结束 {}", student.end_time))
+                        })
                         .child(
                             div()
                                 .flex()

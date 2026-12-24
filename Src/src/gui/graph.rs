@@ -11,7 +11,7 @@ use gpui_kit::*;
 use super::app::{
     AppView, FilterOption, FilterSelect, HINT, LINE, ORANGE, PURPLE, RED, TEXT, filter_box,
 };
-use super::mission::parse_open_at;
+use super::when::TimePickView;
 use crate::api::{
     CourseKind, CourseQuery, School, Session, TeachingClass, TimetableSlot, VolunteerItem,
 };
@@ -64,7 +64,7 @@ pub struct SolveView {
     selected: Vec<VolunteerItem>,
     timetable: Vec<TimetableSlot>,
     name: Entity<InputState>,
-    open_at: Entity<InputState>,
+    when: Entity<TimePickView>,
     node_id: Entity<InputState>,
     node_label: Entity<InputState>,
     node_group: Entity<InputState>,
@@ -117,6 +117,10 @@ impl SolveView {
             },
         )
         .detach();
+        let begin_time = session
+            .as_ref()
+            .map(|session| session.student.begin_time.clone())
+            .unwrap_or_default();
         Self {
             kind,
             host,
@@ -125,7 +129,7 @@ impl SolveView {
             selected,
             timetable,
             name: input(window, cx, "任务名称"),
-            open_at: input(window, cx, "开放时刻, 空则立即. 例 14:00"),
+            when: cx.new(|cx| TimePickView::new(&begin_time, window, cx)),
             node_id: input(window, cx, "教学班编号"),
             node_label: input(window, cx, "课程名或备注"),
             node_group: input(window, cx, "课种, 同课互斥"),
@@ -166,7 +170,6 @@ impl SolveView {
                     .flex_wrap()
                     .gap_2()
                     .child(div().w(px(200.)).child(Input::new(&self.name)))
-                    .child(div().w(px(260.)).child(Input::new(&self.open_at)))
                     .child(
                         Button::new("solve-add")
                             .primary()
@@ -206,6 +209,7 @@ impl SolveView {
                             })),
                     ),
             )
+            .child(self.when.clone())
             .when(self.kind == JobKind::Watch, |this| {
                 this.child(
                     div()
@@ -1273,7 +1277,14 @@ impl SolveView {
     }
 
     fn finish_enqueue(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
-        let open_at = parse_open_at(self.open_at.read(cx).value().as_ref());
+        let open_at = match self.when.read(cx).open_at(cx) {
+            Ok(stamp) => Some(stamp),
+            Err(err) => {
+                self.status = err.into();
+                cx.notify();
+                return;
+            }
+        };
         match self.kind {
             JobKind::Rush => {
                 rush::enqueue(plan, open_at);

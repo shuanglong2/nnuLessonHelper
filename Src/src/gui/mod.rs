@@ -3,6 +3,7 @@ mod graph;
 mod mission;
 mod quick;
 mod theme;
+mod when;
 
 use std::fs;
 

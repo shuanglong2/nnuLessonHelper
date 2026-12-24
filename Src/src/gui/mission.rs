@@ -282,7 +282,7 @@ impl AppView {
         let school = self.school.clone();
         let session = self.session.clone();
         let title = format!("{}  快速任务", kind.label());
-        let options = task_window_options(title, 560., 420., &mut *cx);
+        let options = task_window_options(title, 640., 620., &mut *cx);
         gpui_kit::open_window(options, &mut *cx, move |window, cx| {
             cx.new(|cx| QuickView::new(kind, host, school, session, window, cx))
         })
@@ -357,61 +357,4 @@ fn task_window_options(title: String, width: f32, height: f32, cx: &mut App) -> 
         titlebar.title = Some(title.into());
     }
     options
-}
-
-pub(crate) fn parse_open_at(value: &str) -> Option<i64> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if let Some((hour, minute)) = value.split_once(':') {
-        if !value.contains('-') && !value.contains(' ') {
-            let hour = hour.trim().parse::<i64>().ok()?;
-            let minute = minute.trim().parse::<i64>().ok()?;
-            if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
-                return None;
-            }
-            let now = store::now_secs();
-            let day = now.div_euclid(86400) * 86400;
-            let mut target = day + hour * 3600 + minute * 60 - 8 * 3600;
-            if target <= now {
-                target += 86400;
-            }
-            return Some(target);
-        }
-    }
-    parse_datetime(value)
-}
-
-fn parse_datetime(value: &str) -> Option<i64> {
-    let (date, time) = value.split_once(' ')?;
-    let mut parts = date.split('-');
-    let year = parts.next()?.parse::<i32>().ok()?;
-    let month = parts.next()?.parse::<u32>().ok()?;
-    let day = parts.next()?.parse::<u32>().ok()?;
-    let (hour, minute) = time.split_once(':')?;
-    let hour = hour.parse::<i64>().ok()?;
-    let minute = minute.parse::<i64>().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
-        return None;
-    }
-    let unix = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 - 8 * 3600;
-    Some(unix)
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let mut year = year as i64;
-    let month = month as i64;
-    if month <= 2 {
-        year -= 1;
-    }
-    let era = year.div_euclid(400);
-    let yoe = year.rem_euclid(400);
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
 }

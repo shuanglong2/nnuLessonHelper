@@ -7,7 +7,7 @@ use gpui_kit::*;
 
 use super::app::{AppView, BG, HINT, LINE, TEXT};
 use super::graph::sanitize_id;
-use super::mission::parse_open_at;
+use super::when::TimePickView;
 use crate::api::{School, Session};
 use crate::kernel::{self, WatchSpec};
 use crate::phase::SelectPhase;
@@ -24,7 +24,7 @@ pub struct QuickView {
     add_on: bool,
     drop_id: Entity<InputState>,
     add_id: Entity<InputState>,
-    open_at: Entity<InputState>,
+    when: Entity<TimePickView>,
     watch_capacity: bool,
     watch_conflict: bool,
     status: SharedString,
@@ -40,6 +40,10 @@ impl QuickView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let begin_time = session
+            .as_ref()
+            .map(|session| session.student.begin_time.clone())
+            .unwrap_or_default();
         Self {
             kind,
             host,
@@ -49,8 +53,7 @@ impl QuickView {
             add_on: true,
             drop_id: cx.new(|cx| InputState::new(window, cx).placeholder("退课教学班编号")),
             add_id: cx.new(|cx| InputState::new(window, cx).placeholder("选课教学班编号")),
-            open_at: cx
-                .new(|cx| InputState::new(window, cx).placeholder("开放时刻, 空则立即. 例 14:00")),
+            when: cx.new(|cx| TimePickView::new(&begin_time, window, cx)),
             watch_capacity: true,
             watch_conflict: true,
             status: "勾选要执行的操作, 填入教学班编号后确认入队".into(),
@@ -103,7 +106,14 @@ impl QuickView {
             cx.notify();
             return;
         }
-        let open_at = parse_open_at(self.open_at.read(cx).value().as_ref());
+        let open_at = match self.when.read(cx).open_at(cx) {
+            Ok(stamp) => Some(stamp),
+            Err(err) => {
+                self.status = err.into();
+                cx.notify();
+                return;
+            }
+        };
         let watch = (self.kind == JobKind::Watch).then_some(WatchSpec {
             require_capacity: self.watch_capacity,
             require_conflict: self.watch_conflict,
@@ -219,7 +229,7 @@ impl Render for QuickView {
                         cx,
                         |this, checked| this.add_on = checked,
                     ))
-                    .child(Input::new(&self.open_at))
+                    .child(self.when.clone())
                     .when(self.kind == JobKind::Watch, |this| {
                         this.child(
                             div()

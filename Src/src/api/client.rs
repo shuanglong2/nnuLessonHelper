@@ -97,6 +97,8 @@ pub struct Student {
     pub strategy: String,
     pub can_select: bool,
     pub term_label: String,
+    pub begin_time: String,
+    pub end_time: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,6 +554,12 @@ impl School {
                 .unwrap_or_default(),
             can_select: batch.and_then(|item| item["canSelect"].as_str()) == Some("1"),
             term_label,
+            begin_time: batch
+                .map(|item| first_text(item, &["beginTime", "startTime"]))
+                .unwrap_or_default(),
+            end_time: batch
+                .map(|item| first_text(item, &["endTime"]))
+                .unwrap_or_default(),
         })
     }
 
