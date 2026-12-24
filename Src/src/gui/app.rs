@@ -5,21 +5,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable as _, TitleBar};
+use gpui_kit::component::{ActiveTheme, Disableable, IconName, IndexPath, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::theme;
 use crate::analyse;
 use crate::api::{
-    Course, CourseKind, CoursePage, CourseQuery, School, Session, TeachingClass, TimetableSlot,
-    UnsuccessfulItem, VolunteerItem, course_matches,
+    CascadeCatalog, CascadeOption, Course, CourseKind, CoursePage, CourseQuery, MajorOption,
+    School, Session, TeachingClass, TimetableSlot, UnsuccessfulItem, VolunteerItem, course_matches,
 };
 use crate::auth::{self, ocr};
 use crate::kernel;
@@ -39,12 +40,61 @@ const GREEN: u32 = 0x50fa7b;
 const ORANGE: u32 = 0xffb86c;
 const RED: u32 = 0xff5555;
 
+type FilterSelect = Entity<SelectState<SearchableVec<FilterOption>>>;
+
+#[derive(Clone, PartialEq)]
+struct FilterOption {
+    code: String,
+    label: String,
+}
+
+impl SelectItem for FilterOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.code
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FilterField {
+    Capacity,
+    Conflict,
+    Nature,
+    Category,
+    PublicCategory,
+    Grade,
+    College,
+    Major,
+    RetakeType,
+    Department,
+}
+
 struct AppView {
     username: Entity<InputState>,
     password: Entity<InputState>,
     search: Entity<InputState>,
     query_name: Entity<InputState>,
     query_teacher: Entity<InputState>,
+    capacity: FilterSelect,
+    conflict: FilterSelect,
+    nature: FilterSelect,
+    category: FilterSelect,
+    public_category: FilterSelect,
+    grade: FilterSelect,
+    college: FilterSelect,
+    major: FilterSelect,
+    retake_type: FilterSelect,
+    department: FilterSelect,
+    unprogram_cascade: CascadeCatalog,
+    minor_cascade: CascadeCatalog,
+    cascade_loading: bool,
+    filters_dirty: bool,
+    pending_reload: bool,
     status: SharedString,
     busy: bool,
     loading_more: bool,
@@ -215,15 +265,57 @@ impl AppView {
             state
         });
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索课程"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("请输入关键字"));
         let query_name = cx.new(|cx| InputState::new(window, cx).placeholder("课程名称或课号"));
         let query_teacher = cx.new(|cx| InputState::new(window, cx).placeholder("老师姓名"));
+        let capacity = filter_select(capacity_options(), "2", window, cx);
+        let conflict = filter_select(conflict_options(), "2", window, cx);
+        let nature = filter_select(nature_options(), "", window, cx);
+        let category = filter_select(category_options(), "", window, cx);
+        let public_category = filter_select(public_category_options(), "", window, cx);
+        let grade = filter_select(all_option("全部"), "", window, cx);
+        let college = filter_select(all_option("全部"), "", window, cx);
+        let major = filter_select(all_option("全部"), "", window, cx);
+        let retake_type = filter_select(retake_options(), "", window, cx);
+        let department = filter_select(department_options(), "", window, cx);
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) && matches!(this.nav, Nav::Manual(_))
+            {
+                this.reload_courses(cx);
+            }
+        })
+        .detach();
+        subscribe_filter(cx, &capacity, FilterField::Capacity);
+        subscribe_filter(cx, &conflict, FilterField::Conflict);
+        subscribe_filter(cx, &nature, FilterField::Nature);
+        subscribe_filter(cx, &category, FilterField::Category);
+        subscribe_filter(cx, &public_category, FilterField::PublicCategory);
+        subscribe_filter(cx, &grade, FilterField::Grade);
+        subscribe_filter(cx, &college, FilterField::College);
+        subscribe_filter(cx, &major, FilterField::Major);
+        subscribe_filter(cx, &retake_type, FilterField::RetakeType);
+        subscribe_filter(cx, &department, FilterField::Department);
         Self {
             username,
             password,
             search,
             query_name,
             query_teacher,
+            capacity,
+            conflict,
+            nature,
+            category,
+            public_category,
+            grade,
+            college,
+            major,
+            retake_type,
+            department,
+            unprogram_cascade: CascadeCatalog::default(),
+            minor_cascade: CascadeCatalog::default(),
+            cascade_loading: false,
+            filters_dirty: true,
+            pending_reload: false,
             status: "正在初始化".into(),
             busy: false,
             loading_more: false,
@@ -239,6 +331,7 @@ impl AppView {
             query: CourseQuery {
                 kind: CourseKind::Recommend,
                 conflict: "2".to_string(),
+                capacity: "2".to_string(),
                 ..CourseQuery::default()
             },
             course_page: CoursePage {
@@ -457,15 +550,21 @@ impl AppView {
         self.confirm = None;
         match nav {
             Nav::Manual(kind) => {
+                if self.kind != kind {
+                    self.reset_manual_filters();
+                }
                 self.kind = kind;
                 self.query.kind = kind;
                 self.query.page = 0;
+                self.filters_dirty = true;
+                self.ensure_cascade(cx);
                 self.reload_courses(cx);
             }
             Nav::Query(page) => {
                 self.kind = CourseKind::School;
                 self.query.kind = CourseKind::School;
                 self.query.page = 0;
+                self.reset_manual_filters();
                 self.apply_query_mode(page, cx);
                 self.reload_courses(cx);
             }
@@ -490,9 +589,11 @@ impl AppView {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if self.busy {
+        if self.busy || self.loading_more {
+            self.pending_reload = true;
             return;
         }
+        self.pending_reload = false;
         if matches!(self.nav, Nav::Manual(_)) {
             self.query.keyword = self.search.read(cx).value().to_string();
             self.query.teacher.clear();
@@ -570,7 +671,8 @@ impl AppView {
                                     Some(0)
                                 }
                             });
-                        if this.course_page.courses.len() < 8
+                        if !this.pending_reload
+                            && this.course_page.courses.len() < 8
                             && ((this.course_page.page + 1) * 10) < this.course_page.total
                         {
                             this.load_more_courses(cx);
@@ -578,7 +680,11 @@ impl AppView {
                     }
                     Err(err) => this.status = err.into(),
                 }
-                cx.notify();
+                if this.pending_reload {
+                    this.reload_courses(cx);
+                } else {
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -624,13 +730,18 @@ impl AppView {
                         this.course_page.total
                     )
                     .into();
-                    if this.course_page.courses.len() < 8
+                    if !this.pending_reload
+                        && this.course_page.courses.len() < 8
                         && ((this.course_page.page + 1) * 10) < this.course_page.total
                     {
                         this.load_more_courses(cx);
                     }
                 }
-                cx.notify();
+                if this.pending_reload {
+                    this.reload_courses(cx);
+                } else {
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -1887,80 +1998,184 @@ impl AppView {
             )
     }
 
+    fn reset_manual_filters(&mut self) {
+        self.query.conflict = "2".to_string();
+        self.query.capacity = "2".to_string();
+        self.query.nature.clear();
+        self.query.category.clear();
+        self.query.public_category.clear();
+        self.query.grade.clear();
+        self.query.college.clear();
+        self.query.major.clear();
+        self.query.retake_type.clear();
+        self.query.department.clear();
+        self.filters_dirty = true;
+    }
+
+    fn apply_filter(&mut self, field: FilterField, code: String, cx: &mut Context<Self>) {
+        match field {
+            FilterField::Capacity => self.query.capacity = code,
+            FilterField::Conflict => self.query.conflict = code,
+            FilterField::Nature => self.query.nature = code,
+            FilterField::Category => self.query.category = code,
+            FilterField::PublicCategory => self.query.public_category = code,
+            FilterField::Grade => {
+                self.query.grade = code;
+                self.query.major.clear();
+                self.filters_dirty = true;
+            }
+            FilterField::College => {
+                self.query.college = code;
+                self.query.major.clear();
+                self.filters_dirty = true;
+            }
+            FilterField::Major => self.query.major = code,
+            FilterField::RetakeType => self.query.retake_type = code,
+            FilterField::Department => self.query.department = code,
+        }
+        if matches!(self.nav, Nav::Manual(_)) {
+            self.query.page = 0;
+            self.reload_courses(cx);
+        }
+    }
+
+    fn ensure_cascade(&mut self, cx: &mut Context<Self>) {
+        let minor = match self.kind {
+            CourseKind::Minor => true,
+            CourseKind::UnProgram => false,
+            _ => return,
+        };
+        let ready = if minor {
+            !self.minor_cascade.grades.is_empty()
+        } else {
+            !self.unprogram_cascade.grades.is_empty()
+        };
+        if ready || self.cascade_loading {
+            return;
+        }
+        let Some(school) = self.school.clone() else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.cascade_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { school.cascade(&session.token, minor) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.cascade_loading = false;
+                match result {
+                    Ok(catalog) => {
+                        if minor {
+                            this.minor_cascade = catalog;
+                        } else {
+                            this.unprogram_cascade = catalog;
+                        }
+                        this.filters_dirty = true;
+                    }
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn sync_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.nav, Nav::Manual(_)) {
+            self.ensure_cascade(cx);
+        }
+        if !self.filters_dirty {
+            return;
+        }
+        self.filters_dirty = false;
+        let catalog = if self.kind == CourseKind::Minor {
+            self.minor_cascade.clone()
+        } else {
+            self.unprogram_cascade.clone()
+        };
+        let grades = cascade_options(&catalog.grades);
+        let colleges = cascade_options(&catalog.colleges);
+        let majors = major_options(&catalog.majors, &self.query.grade, &self.query.college);
+        if !majors.iter().any(|item| item.code == self.query.major) {
+            self.query.major.clear();
+        }
+        set_filter_items(&self.grade, grades, &self.query.grade, window, cx);
+        set_filter_items(&self.college, colleges, &self.query.college, window, cx);
+        set_filter_items(&self.major, majors, &self.query.major, window, cx);
+        set_filter_value(&self.capacity, &self.query.capacity, window, cx);
+        set_filter_value(&self.conflict, &self.query.conflict, window, cx);
+        set_filter_value(&self.nature, &self.query.nature, window, cx);
+        set_filter_value(&self.category, &self.query.category, window, cx);
+        set_filter_value(
+            &self.public_category,
+            &self.query.public_category,
+            window,
+            cx,
+        );
+        set_filter_value(&self.retake_type, &self.query.retake_type, window, cx);
+        set_filter_value(&self.department, &self.query.department, window, cx);
+    }
+
     fn filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let mut bar = div()
             .px_5()
             .py_3()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
-            .child(self.filter_chip(
-                "conflict",
-                format!("冲突 {}", conflict_label(&self.query.conflict)),
-                cx,
-                |this| {
-                    this.query.conflict = match this.query.conflict.as_str() {
-                        "2" => "1".to_string(),
-                        "1" => "0".to_string(),
-                        _ => "2".to_string(),
-                    };
-                },
-            ))
-            .child(self.filter_chip(
-                "nature",
-                format!("性质 {}", nature_label(&self.query.nature)),
-                cx,
-                |this| {
-                    this.query.nature = match this.query.nature.as_str() {
-                        "" => "1".to_string(),
-                        "1" => "2".to_string(),
-                        _ => String::new(),
-                    };
-                },
-            ))
-            .child(self.filter_chip(
-                "category",
-                format!("类别 {}", category_label(&self.query.category)),
-                cx,
-                |this| {
-                    this.query.category = next_category(&this.query.category);
-                },
-            ))
-            .child(div().w(px(240.)).child(Input::new(&self.search)))
+            .gap_2();
+        if self.phase() == SelectPhase::Direct && self.kind != CourseKind::School {
+            bar = bar.child(filter_box(&self.capacity, "是否已满: ", 168., false));
+        }
+        match self.kind {
+            CourseKind::Recommend | CourseKind::Program | CourseKind::Sport => {
+                bar = bar
+                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
+                    .child(filter_box(&self.nature, "性质: ", 148., false))
+                    .child(filter_box(&self.category, "类别: ", 196., true));
+            }
+            CourseKind::UnProgram | CourseKind::Minor => {
+                bar = bar
+                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
+                    .child(filter_box(&self.nature, "性质: ", 148., false))
+                    .child(filter_box(&self.category, "类别: ", 196., true))
+                    .child(filter_box(&self.grade, "年级: ", 140., true))
+                    .child(filter_box(&self.college, "院系: ", 220., true))
+                    .child(filter_box(&self.major, "专业: ", 220., true));
+            }
+            CourseKind::Public => {
+                bar = bar
+                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
+                    .child(filter_box(&self.public_category, "类别: ", 240., true));
+            }
+            CourseKind::Retake => {
+                bar = bar
+                    .child(filter_box(&self.conflict, "冲突: ", 148., false))
+                    .child(filter_box(&self.nature, "性质: ", 148., false))
+                    .child(filter_box(&self.category, "类别: ", 196., true))
+                    .child(filter_box(&self.retake_type, "选课类型: ", 168., false));
+            }
+            CourseKind::School => {
+                bar = bar
+                    .child(filter_box(&self.department, "开课单位: ", 240., true))
+                    .child(filter_box(&self.public_category, "类别: ", 240., true));
+            }
+        }
+        bar.child(div().w(px(240.)).child(Input::new(&self.search)))
             .child(
                 Button::new("search")
                     .primary()
-                    .label("筛选")
+                    .label("搜索")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.query.page = 0;
                         this.reload_courses(cx);
                     })),
             )
-    }
-
-    fn filter_chip(
-        &self,
-        id: &'static str,
-        label: String,
-        cx: &mut Context<Self>,
-        change: fn(&mut Self),
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(LINE))
-            .text_color(rgb(TEXT))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                change(this);
-                this.query.page = 0;
-                this.reload_courses(cx);
-            }))
     }
 
     fn course_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2288,6 +2503,9 @@ impl Render for AppView {
         if let Some(next) = self.pending_size.take() {
             window.resize(next);
         }
+        if self.page == Page::Shell {
+            self.sync_filters(window, cx);
+        }
         let body = match self.page {
             Page::Boot => self.boot_page().into_any_element(),
             Page::Login => self.login_page(cx).into_any_element(),
@@ -2400,7 +2618,7 @@ fn take_bracket(input: &str) -> Option<(&str, &str)> {
 
 fn course_cache_key(student: &str, batch: &str, query: &CourseQuery) -> String {
     format!(
-        "courses:{student}:{batch}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "courses:{student}:{batch}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         query.kind.code(),
         query.page,
         query.keyword,
@@ -2408,8 +2626,16 @@ fn course_cache_key(student: &str, batch: &str, query: &CourseQuery) -> String {
         query.week,
         query.weekday,
         query.section,
+        query.conflict,
+        query.capacity,
         query.nature,
-        query.category
+        query.category,
+        query.public_category,
+        query.grade,
+        query.college,
+        query.major,
+        query.retake_type,
+        query.department
     )
 }
 
@@ -2548,49 +2774,211 @@ fn clock_label() -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-fn conflict_label(value: &str) -> &'static str {
-    match value {
-        "1" => "冲突",
-        "0" => "不冲突",
-        _ => "全部",
-    }
-}
-
-fn nature_label(value: &str) -> &'static str {
-    match value {
-        "1" => "必修课",
-        "2" => "选修课",
-        _ => "全部",
-    }
-}
-
-fn category_label(value: &str) -> &'static str {
-    match value {
-        "1" => "公共必修课程",
-        "2" => "博雅教育课程",
-        "3" => "自主发展课程",
-        "5" => "专业基础课程",
-        "6" => "专业主干课程",
-        "7" => "学科基础课程",
-        "8" => "教师教育课程",
-        _ => "全部",
-    }
-}
-
-fn next_category(value: &str) -> String {
-    match value {
-        "" => "1",
-        "1" => "2",
-        "2" => "3",
-        "3" => "5",
-        "5" => "6",
-        "6" => "7",
-        "7" => "8",
-        _ => "",
-    }
-    .to_string()
-}
-
 fn empty_zero(value: &str) -> &str {
     if value.is_empty() { "0" } else { value }
+}
+
+fn subscribe_filter(cx: &mut Context<AppView>, select: &FilterSelect, field: FilterField) {
+    cx.subscribe(
+        select,
+        move |this, _, event: &SelectEvent<SearchableVec<FilterOption>>, cx| {
+            if let SelectEvent::Confirm(Some(code)) = event {
+                this.apply_filter(field, code.clone(), cx);
+            }
+        },
+    )
+    .detach();
+}
+
+fn filter_select(
+    options: Vec<FilterOption>,
+    selected: &str,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> FilterSelect {
+    let index = options
+        .iter()
+        .position(|item| item.code == selected)
+        .unwrap_or(0);
+    cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(options),
+            Some(IndexPath::new(index)),
+            window,
+            cx,
+        )
+    })
+}
+
+fn filter_box(
+    select: &FilterSelect,
+    prefix: &'static str,
+    width: f32,
+    searchable: bool,
+) -> impl IntoElement {
+    div().w(px(width)).child(
+        Select::new(select)
+            .title_prefix(prefix)
+            .placeholder("全部")
+            .searchable(searchable),
+    )
+}
+
+fn set_filter_items(
+    select: &FilterSelect,
+    items: Vec<FilterOption>,
+    selected: &str,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) {
+    select.update(cx, |state, cx| {
+        state.set_items(SearchableVec::new(items), window, cx);
+        state.set_selected_value(&selected.to_string(), window, cx);
+    });
+}
+
+fn set_filter_value(
+    select: &FilterSelect,
+    selected: &str,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) {
+    select.update(cx, |state, cx| {
+        state.set_selected_value(&selected.to_string(), window, cx);
+    });
+}
+
+fn option(code: &str, label: &str) -> FilterOption {
+    FilterOption {
+        code: code.to_string(),
+        label: label.to_string(),
+    }
+}
+
+fn all_option(label: &str) -> Vec<FilterOption> {
+    vec![option("", label)]
+}
+
+fn capacity_options() -> Vec<FilterOption> {
+    vec![
+        option("1", "已满"),
+        option("0", "未满"),
+        option("2", "全部"),
+    ]
+}
+
+fn conflict_options() -> Vec<FilterOption> {
+    vec![
+        option("2", "全部"),
+        option("1", "冲突"),
+        option("0", "不冲突"),
+    ]
+}
+
+fn nature_options() -> Vec<FilterOption> {
+    vec![
+        option("", "全部"),
+        option("1", "必修课"),
+        option("2", "选修课"),
+    ]
+}
+
+fn category_options() -> Vec<FilterOption> {
+    vec![
+        option("", "全部"),
+        option("1", "公共必修课程"),
+        option("2", "博雅教育课程"),
+        option("3", "自主发展课程"),
+        option("5", "专业基础课程"),
+        option("6", "专业主干课程"),
+        option("7", "学科基础课程"),
+        option("8", "教师教育课程"),
+    ]
+}
+
+fn public_category_options() -> Vec<FilterOption> {
+    vec![
+        option("", "全部"),
+        option("01", "人文与社会"),
+        option("02", "科技与社会\\科技与自然"),
+        option("03", "艺术与人生\\艺术与审美"),
+        option("06", "创新与创业"),
+        option("08", "国际视野与文明互鉴"),
+        option("09", "身心健康与生命关怀"),
+        option("10", "数理基础与科学技术"),
+        option("11", "人文经典与社会研究"),
+        option("12", "艺术鉴赏与审美体验"),
+        option("13", "文化根脉与家国情怀"),
+    ]
+}
+
+fn retake_options() -> Vec<FilterOption> {
+    vec![
+        option("", "全部"),
+        option("1", "缓考首修"),
+        option("2", "重修"),
+    ]
+}
+
+fn department_options() -> Vec<FilterOption> {
+    let mut items = all_option("全部");
+    items.extend([
+        option("01", "文学院"),
+        option("02", "历史文博学院"),
+        option("03", "公共管理学院"),
+        option("100193", "美育中心"),
+        option("04", "教育科学学院"),
+        option("05", "外国语学院"),
+        option("06", "数学科学学院"),
+        option("07", "物理科学与技术学院"),
+        option("08", "化学与材料科学学院"),
+        option("09", "生命科学学院"),
+        option("10", "地理科学学院"),
+        option("11", "音乐学院"),
+        option("12", "美术学院"),
+        option("13", "体育科学学院"),
+        option("14", "新闻与传播学院"),
+        option("15", "商学院"),
+        option("16", "金陵女子学院"),
+        option("17", "法学院"),
+        option("18", "心理学院"),
+        option("19", "计算机与电子信息学院"),
+        option("20", "能源科学与工程学院"),
+        option("21", "电气与自动化工程学院"),
+        option("22", "教师教育学院"),
+        option("23", "强化培养学院"),
+        option("24", "国际文化教育学院"),
+        option("25", "马克思主义学院"),
+        option("26", "环境学院"),
+        option("27", "海洋科学与工程学院"),
+        option("28", "食品与制药工程学院"),
+        option("100811", "麦考瑞大学联合学院"),
+        option("90", "学生工作处"),
+        option("91", "人民武装部"),
+        option("100", "大学外语教学部"),
+        option("102", "大学计算机教学部"),
+        option("103", "大学数学教学部"),
+        option("00", "教务处"),
+    ]);
+    items
+}
+
+fn cascade_options(items: &[CascadeOption]) -> Vec<FilterOption> {
+    let mut options = all_option("全部");
+    options.extend(items.iter().map(|item| option(&item.code, &item.name)));
+    options
+}
+
+fn major_options(items: &[MajorOption], grade: &str, college: &str) -> Vec<FilterOption> {
+    let mut options = all_option("全部");
+    if grade.is_empty() || college.is_empty() {
+        return options;
+    }
+    options.extend(
+        items
+            .iter()
+            .filter(|item| item.grade == grade && item.college == college)
+            .map(|item| option(&item.code, &item.name)),
+    );
+    options
 }

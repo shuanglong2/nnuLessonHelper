@@ -191,8 +191,36 @@ pub struct CourseQuery {
     pub section: String,
     pub term: String,
     pub conflict: String,
+    pub capacity: String,
     pub nature: String,
     pub category: String,
+    pub public_category: String,
+    pub grade: String,
+    pub college: String,
+    pub major: String,
+    pub retake_type: String,
+    pub department: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CascadeOption {
+    pub code: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MajorOption {
+    pub grade: String,
+    pub college: String,
+    pub code: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CascadeCatalog {
+    pub grades: Vec<CascadeOption>,
+    pub colleges: Vec<CascadeOption>,
+    pub majors: Vec<MajorOption>,
 }
 
 impl Default for CourseKind {
@@ -555,6 +583,13 @@ impl School {
             } else {
                 query.conflict.clone()
             });
+            if SelectPhase::of(student) == SelectPhase::Direct {
+                data["checkCapacity"] = Value::String(if query.capacity.is_empty() {
+                    "2".to_string()
+                } else {
+                    query.capacity.clone()
+                });
+            }
         }
         data["queryContent"] = Value::String(query_content(query));
         let setting = serde_json::json!({
@@ -822,6 +857,98 @@ impl School {
         Err("请求超时, 请稍后再试".to_string())
     }
 
+    pub fn cascade(&self, token: &str, minor: bool) -> Result<CascadeCatalog, String> {
+        let prefix = if minor { "fx" } else { "zx" };
+        let grades = self.cascade_map(token, prefix, "nj")?;
+        let colleges = self.cascade_map(token, prefix, "yx")?;
+        let majors = self.cascade_majors(token, prefix)?;
+        Ok(CascadeCatalog {
+            grades,
+            colleges,
+            majors,
+        })
+    }
+
+    fn cascade_map(
+        &self,
+        token: &str,
+        prefix: &str,
+        kind: &str,
+    ) -> Result<Vec<CascadeOption>, String> {
+        let value = self.cascade_json(token, prefix, kind)?;
+        let mut items = Vec::new();
+        match value {
+            Value::Object(map) => {
+                for (code, name) in map {
+                    let name = name.as_str().unwrap_or("").to_string();
+                    if !code.is_empty() && !name.is_empty() {
+                        items.push(CascadeOption { code, name });
+                    }
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    let code = first_text(&row, &["code", "ZXNJ", "ZXYX", "FXNJ", "FXYX"]);
+                    let name = first_text(&row, &["name", "ZXNJ", "ZXYXMC", "FXYXMC"]);
+                    if !code.is_empty() {
+                        items.push(CascadeOption {
+                            name: if name.is_empty() { code.clone() } else { name },
+                            code,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        if kind == "nj" {
+            items.sort_by(|left, right| right.code.cmp(&left.code));
+        }
+        Ok(items)
+    }
+
+    fn cascade_majors(&self, token: &str, prefix: &str) -> Result<Vec<MajorOption>, String> {
+        let value = self.cascade_json(token, prefix, "zy")?;
+        let mut items = Vec::new();
+        if let Value::Object(map) = value {
+            for (_, row) in map {
+                let grade = first_text(&row, &["ZXNJ", "FXNJ"]);
+                let college = first_text(&row, &["ZXYX", "FXYX"]);
+                let code = first_text(&row, &["ZXZY", "FXZY", "code"]);
+                let name = first_text(&row, &["ZXZYMC", "FXZYMC", "name"]);
+                if !code.is_empty() {
+                    items.push(MajorOption {
+                        grade,
+                        college,
+                        name: if name.is_empty() { code.clone() } else { name },
+                        code,
+                    });
+                }
+            }
+        }
+        items.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(items)
+    }
+
+    fn cascade_json(&self, token: &str, prefix: &str, kind: &str) -> Result<Value, String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/publicinfo/{prefix}/{kind}.do?timestamp={}",
+            now_ms()
+        );
+        let value = self.get_json(&url, Some(token))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"]
+                .as_str()
+                .unwrap_or("读取年级院系专业失败")
+                .to_string());
+        }
+        match &value["msg"] {
+            Value::String(text) => {
+                serde_json::from_str(text).map_err(|err| format!("年级院系专业数据无法解析: {err}"))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
     pub fn online_users(&self) -> Result<String, String> {
         let url = format!(
             "{BASE}/sys/xsxkapp/publicinfo/onlineUsers.do?timestamp={}",
@@ -859,11 +986,30 @@ impl School {
 
 fn query_content(query: &CourseQuery) -> String {
     let mut parts = Vec::new();
-    if !query.nature.is_empty() {
-        parts.push(format!("KCXZ:{}", query.nature));
+    match query.kind {
+        CourseKind::Public => push_query(&mut parts, "XGXKLBDM", &query.public_category),
+        CourseKind::School => {
+            push_query(&mut parts, "KKDWDM", &query.department);
+            push_query(&mut parts, "XGXKLBDM", &query.public_category);
+        }
+        _ => {
+            push_query(&mut parts, "KCXZ", &query.nature);
+            push_query(&mut parts, "KCLB", &query.category);
+        }
     }
-    if !query.category.is_empty() {
-        parts.push(format!("KCLB:{}", query.category));
+    match query.kind {
+        CourseKind::UnProgram => {
+            push_query(&mut parts, "ZXNJ", &query.grade);
+            push_query(&mut parts, "ZXYX", &query.college);
+            push_query(&mut parts, "ZXZY", &query.major);
+        }
+        CourseKind::Minor => {
+            push_query(&mut parts, "FXNJ", &query.grade);
+            push_query(&mut parts, "FXYX", &query.college);
+            push_query(&mut parts, "FXZY", &query.major);
+        }
+        CourseKind::Retake => push_query(&mut parts, "CXCKLX", &query.retake_type),
+        _ => {}
     }
     for text in [
         query.keyword.trim(),
@@ -875,6 +1021,12 @@ fn query_content(query: &CourseQuery) -> String {
         }
     }
     parts.join(",")
+}
+
+fn push_query(parts: &mut Vec<String>, key: &str, value: &str) {
+    if !value.is_empty() {
+        parts.push(format!("{key}:{value}"));
+    }
 }
 
 pub fn course_matches(course: &Course, query: &CourseQuery) -> bool {
