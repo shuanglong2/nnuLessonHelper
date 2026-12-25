@@ -583,7 +583,11 @@ impl School {
         self.courses(student, token, &query).map(|_| ())
     }
 
-    pub fn school_clock(&self, student: &Student, _token: &str) -> Result<(String, String), String> {
+    pub fn school_clock(
+        &self,
+        student: &Student,
+        _token: &str,
+    ) -> Result<(String, String), String> {
         if !student.current_time.trim().is_empty() {
             return Ok((student.current_time.clone(), student.begin_time.clone()));
         }

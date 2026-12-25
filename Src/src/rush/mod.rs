@@ -278,7 +278,9 @@ pub fn run_loop(once: bool) {
                             }
                             if let Some(open) = rush_open {
                                 let now = clock.now_ms();
-                                if !aligned_edge && now >= open - 3_000 && now < open - FIRE_AHEAD_MS
+                                if !aligned_edge
+                                    && now >= open - 3_000
+                                    && now < open - FIRE_AHEAD_MS
                                 {
                                     let _ = clock.align_second(school, session);
                                     aligned_edge = true;
@@ -287,7 +289,8 @@ pub fn run_loop(once: bool) {
                         } else if clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS {
                             if let Err(err) = clock.sync(school, session) {
                                 eprintln!("同步选课系统时间失败: {err}");
-                                if api::session_expired(&err) || err.contains("读取学籍失败") {
+                                if api::session_expired(&err) || err.contains("读取学籍失败")
+                                {
                                     lost = true;
                                 }
                             }
