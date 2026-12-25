@@ -250,64 +250,70 @@ pub fn run_loop(once: bool) {
         }
         match refresh_live(&mut live) {
             Ok(()) => {
+                let mut lost = false;
                 if let Some((school, session)) = live.as_mut() {
                     if !clock.ready {
                         if let Err(err) = clock.sync(school, session) {
                             eprintln!("同步选课系统时间失败: {err}");
                             if api::session_expired(&err) || err.contains("读取学籍失败") {
-                                *live = None;
-                                continue;
+                                lost = true;
                             }
                         }
                     }
-                    let rush_open = next_rush_open_ms(session);
-                    let now_ms = clock.now_ms();
-                    let preparing = rush_open
-                        .is_some_and(|open| now_ms >= open - PREPARE_AHEAD_MS && now_ms < open);
-                    if preparing {
-                        if aligned_open != rush_open {
-                            if let Err(err) = clock.sync(school, session) {
-                                eprintln!("准备阶段同步时间失败: {err}");
+                    if !lost {
+                        let rush_open = next_rush_open_ms(session);
+                        let now_ms = clock.now_ms();
+                        let preparing = rush_open
+                            .is_some_and(|open| now_ms >= open - PREPARE_AHEAD_MS && now_ms < open);
+                        if preparing {
+                            if aligned_open != rush_open {
+                                if let Err(err) = clock.sync(school, session) {
+                                    eprintln!("准备阶段同步时间失败: {err}");
+                                }
+                                if let Some(open) = rush_open {
+                                    aligned_open = Some(open);
+                                    aligned_edge = false;
+                                    mark_rush_prepare(open, clock.now_ms());
+                                }
                             }
                             if let Some(open) = rush_open {
-                                aligned_open = Some(open);
-                                aligned_edge = false;
-                                mark_rush_prepare(open, clock.now_ms());
+                                let now = clock.now_ms();
+                                if !aligned_edge && now >= open - 3_000 && now < open - FIRE_AHEAD_MS
+                                {
+                                    let _ = clock.align_second(school, session);
+                                    aligned_edge = true;
+                                }
                             }
-                        }
-                        if let Some(open) = rush_open {
-                            let now = clock.now_ms();
-                            if !aligned_edge && now >= open - 3_000 && now < open - FIRE_AHEAD_MS {
-                                let _ = clock.align_second(school, session);
-                                aligned_edge = true;
+                        } else if clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS {
+                            if let Err(err) = clock.sync(school, session) {
+                                eprintln!("同步选课系统时间失败: {err}");
+                                if api::session_expired(&err) || err.contains("读取学籍失败") {
+                                    lost = true;
+                                }
                             }
-                        }
-                    } else if clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS {
-                        if let Err(err) = clock.sync(school, session) {
-                            eprintln!("同步选课系统时间失败: {err}");
-                            if api::session_expired(&err) || err.contains("读取学籍失败") {
-                                *live = None;
-                                clock.ready = false;
-                                continue;
-                            }
-                        }
-                        match school.keepalive(&session.student, &session.token) {
-                            Ok(()) => last_keepalive = clock.now_ms(),
-                            Err(err) if api::session_expired(&err) => {
-                                eprintln!("保活发现登录失效, 正在重新登录");
-                                *live = None;
-                                clock.ready = false;
-                                continue;
-                            }
-                            Err(err) => {
-                                eprintln!("保活失败: {err}");
-                                last_keepalive = clock.now_ms();
+                            if !lost {
+                                match school.keepalive(&session.student, &session.token) {
+                                    Ok(()) => last_keepalive = clock.now_ms(),
+                                    Err(err) if api::session_expired(&err) => {
+                                        eprintln!("保活发现登录失效, 正在重新登录");
+                                        lost = true;
+                                    }
+                                    Err(err) => {
+                                        eprintln!("保活失败: {err}");
+                                        last_keepalive = clock.now_ms();
+                                    }
+                                }
                             }
                         }
                     }
-                    if let Some((school, session)) = live.as_ref() {
+                    if !lost {
                         tick(school, session, &clock, &mut watch_clock);
                     }
+                }
+                if lost {
+                    live = None;
+                    clock.ready = false;
+                    continue;
                 }
             }
             Err(err) => {
