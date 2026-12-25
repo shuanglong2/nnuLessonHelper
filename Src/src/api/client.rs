@@ -430,6 +430,11 @@ impl School {
         self.login_inner(username, encrypted_password, true)
     }
 
+    pub fn refresh_student(&self, session: &mut Session) -> Result<(), String> {
+        session.student = self.student(&session.student.number, &session.token)?;
+        Ok(())
+    }
+
     pub fn restore(&self, username: &str, token: &str, cookies: &str) -> Result<Session, String> {
         if username.trim().is_empty() || token.trim().is_empty() || cookies.trim().is_empty() {
             return Err("保存的登录信息不足".to_string());

@@ -1244,7 +1244,18 @@ impl SolveView {
                 .is_some_and(|session| SelectPhase::of(&session.student) == SelectPhase::Direct)
         {
             if let (Some(school), Some(session)) = (self.school.clone(), self.session.clone()) {
-                let ids = plan.target.clone();
+                let ids: Vec<String> = plan
+                    .target
+                    .iter()
+                    .filter(|id| {
+                        !plan
+                            .topology
+                            .nodes
+                            .iter()
+                            .any(|node| node.teaching_class_id == **id && node.selected)
+                    })
+                    .cloned()
+                    .collect();
                 cx.spawn_in(window, async move |this, cx| {
                     let blocked = cx
                         .background_spawn(async move {

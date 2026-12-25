@@ -21,6 +21,13 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
             log,
         };
     }
+    if plan.steps.is_empty() {
+        return ExecReport {
+            ok: true,
+            message: format!("{} 无需改动", plan.name),
+            log,
+        };
+    }
     if !session.student.can_select {
         return ExecReport {
             ok: false,
@@ -34,7 +41,16 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
         log.push("预选阶段退选的是志愿, 抽签前仍可再改".to_string());
     }
 
-    let mut held = current_ids(school, session);
+    let mut held = match snapshot(school, session) {
+        Ok(ids) => ids,
+        Err(err) => {
+            return ExecReport {
+                ok: false,
+                message: format!("读取当前课表失败: {err}"),
+                log,
+            };
+        }
+    };
     for (index, step) in plan.steps.iter().enumerate() {
         match run_step(school, session, plan, step, &mut held, &mut log) {
             Ok(()) => {}
@@ -82,11 +98,22 @@ pub fn check_ready(
     require_capacity: bool,
     require_conflict: bool,
 ) -> Result<(), String> {
+    if !plan.success {
+        return Err(if plan.error.is_empty() {
+            "计划不可执行".to_string()
+        } else {
+            plan.error.clone()
+        });
+    }
     if !session.student.can_select {
         return Err("选课尚未开放".to_string());
     }
+    let held = snapshot(school, session)?;
     if SelectPhase::of(&session.student) == SelectPhase::Direct && require_capacity {
         for id in grab_ids(plan) {
+            if held.iter().any(|item| item == &id) {
+                continue;
+            }
             if !school.class_free(&session.student, &session.token, &id)? {
                 return Err(format!("{id} 当前已满"));
             }
@@ -94,22 +121,49 @@ pub fn check_ready(
     }
     if require_conflict {
         for id in &plan.target {
-            if plan
-                .topology
-                .nodes
-                .iter()
-                .any(|node| node.teaching_class_id == *id && node.selected)
-            {
+            if held.iter().any(|item| item == id) {
                 continue;
             }
             if let Err(err) = school.can_choose(&session.student, &session.token, id) {
-                if err.contains("冲突") {
-                    return Err(err);
+                if err.contains("冲突") && !conflict_unresolved(plan, &held, id) {
+                    continue;
                 }
+                return Err(err);
             }
         }
     }
     Ok(())
+}
+
+fn conflict_unresolved(plan: &Plan, held: &[String], target: &str) -> bool {
+    let drops: Vec<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| step.op == StepOp::Delete)
+        .map(|step| step.teaching_class_id.as_str())
+        .collect();
+    let mut saw_blocker = false;
+    for node in &plan.topology.nodes {
+        if node.teaching_class_id == target {
+            continue;
+        }
+        if !held.iter().any(|id| id == &node.teaching_class_id) {
+            continue;
+        }
+        if !conflicts(plan, target, &node.teaching_class_id) {
+            continue;
+        }
+        saw_blocker = true;
+        if !drops.iter().any(|id| *id == node.teaching_class_id) {
+            return true;
+        }
+    }
+    if !saw_blocker {
+        return !drops
+            .iter()
+            .any(|id| held.iter().any(|held_id| held_id == id));
+    }
+    false
 }
 
 enum Failover {
@@ -128,23 +182,41 @@ fn run_step(
 ) -> Result<(), String> {
     match step.op {
         StepOp::Check => {
+            if held.iter().any(|id| id == &step.teaching_class_id) {
+                log.push(format!("{} 已在课表, 跳过检查", step.teaching_class_id));
+                return Ok(());
+            }
             if SelectPhase::of(&session.student) == SelectPhase::Direct {
                 wait_free(school, session, &step.teaching_class_id)?;
+            }
+            if let Err(err) =
+                school.can_choose(&session.student, &session.token, &step.teaching_class_id)
+            {
+                if err.contains("冲突") {
+                    return Err(err);
+                }
             }
             log.push(step.note.clone());
             Ok(())
         }
         StepOp::Delete => {
+            if !held.iter().any(|id| id == &step.teaching_class_id) {
+                log.push(format!("{} 已不在课表, 跳过退课", step.teaching_class_id));
+                return Ok(());
+            }
             recheck_before_delete(school, session, plan, &step.teaching_class_id)?;
             kernel_drop(school, session, &step.teaching_class_id)?;
-            held.retain(|id| id != &step.teaching_class_id);
-            *held = current_ids(school, session);
+            *held = snapshot(school, session)?;
             log.push(step.note.clone());
             Ok(())
         }
         StepOp::Add => {
+            if held.iter().any(|id| id == &step.teaching_class_id) {
+                log.push(format!("{} 已在课表, 跳过选课", step.teaching_class_id));
+                return Ok(());
+            }
             add_class(school, session, plan, &step.teaching_class_id)?;
-            *held = current_ids(school, session);
+            *held = snapshot(school, session)?;
             log.push(step.note.clone());
             Ok(())
         }
@@ -161,11 +233,16 @@ fn try_failover(
 ) -> Failover {
     for alt in &step.failover {
         if held.iter().any(|id| id == &alt.teaching_class_id) {
-            continue;
+            return match role_of(plan, &alt.teaching_class_id) {
+                Role::Grab => Failover::Grab,
+                Role::Fallback | Role::Restore => Failover::Safe(alt.teaching_class_id.clone()),
+            };
         }
         log.push(format!("尝试 {}", alt.note));
         if add_class(school, session, plan, &alt.teaching_class_id).is_ok() {
-            *held = current_ids(school, session);
+            if let Ok(ids) = snapshot(school, session) {
+                *held = ids;
+            }
             log.push(format!("{} 成功", alt.note));
             return match role_of(plan, &alt.teaching_class_id) {
                 Role::Grab => Failover::Grab,
@@ -177,6 +254,12 @@ fn try_failover(
 }
 
 fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<String>) -> bool {
+    let scope: Vec<String> = plan
+        .topology
+        .nodes
+        .iter()
+        .map(|node| node.teaching_class_id.clone())
+        .collect();
     let original: Vec<String> = plan
         .topology
         .nodes
@@ -185,8 +268,17 @@ fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<Strin
         .map(|node| node.teaching_class_id.clone())
         .collect();
     let mut ok = true;
-    let held = current_ids(school, session);
+    let held = match snapshot(school, session) {
+        Ok(ids) => ids,
+        Err(err) => {
+            log.push(format!("回退前读取课表失败: {err}"));
+            return false;
+        }
+    };
     for id in &held {
+        if !scope.iter().any(|item| item == id) {
+            continue;
+        }
         if original.iter().any(|item| item == id) {
             continue;
         }
@@ -199,7 +291,7 @@ fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<Strin
         }
     }
 
-    let mut now = current_ids(school, session);
+    let mut now = snapshot(school, session).unwrap_or_default();
     for id in &original {
         if now.iter().any(|item| item == id) {
             continue;
@@ -279,11 +371,15 @@ fn recheck_before_delete(
         .target
         .iter()
         .filter(|id| {
-            plan.topology.nodes.iter().any(|node| {
-                node.teaching_class_id == **id
-                    && node.group == group
-                    && role_of(plan, id) == Role::Grab
-            })
+            if role_of(plan, id) != Role::Grab {
+                return false;
+            }
+            let same_group = plan
+                .topology
+                .nodes
+                .iter()
+                .any(|node| node.teaching_class_id == **id && node.group == group);
+            same_group || conflicts(plan, dropping, id)
         })
         .cloned()
         .collect();
@@ -319,6 +415,12 @@ fn add_class(
     plan: &Plan,
     teaching_class_id: &str,
 ) -> Result<(), String> {
+    if snapshot(school, session)
+        .ok()
+        .is_some_and(|ids| ids.iter().any(|id| id == teaching_class_id))
+    {
+        return Ok(());
+    }
     let node = plan
         .topology
         .nodes
@@ -331,6 +433,7 @@ fn add_class(
     loop {
         match school.kernel_add(&session.student, &session.token, kind, teaching_class_id) {
             Ok(_) => return Ok(()),
+            Err(err) if already_held(&err) => return Ok(()),
             Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
                 thread::sleep(RETRY_WAIT);
             }
@@ -344,6 +447,12 @@ fn kernel_drop(
     session: &Session,
     teaching_class_id: &str,
 ) -> Result<String, String> {
+    if snapshot(school, session)
+        .ok()
+        .is_some_and(|ids| ids.iter().all(|id| id != teaching_class_id))
+    {
+        return Ok("已不在课表".to_string());
+    }
     let started = Instant::now();
     loop {
         match school.delete_volunteer(
@@ -353,6 +462,7 @@ fn kernel_drop(
             phase::SelectPhase::of(&session.student).drop_ok(),
         ) {
             Ok(message) => return Ok(message),
+            Err(err) if already_dropped(&err) => return Ok("已不在课表".to_string()),
             Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
                 thread::sleep(RETRY_WAIT);
             }
@@ -361,23 +471,25 @@ fn kernel_drop(
     }
 }
 
-fn current_ids(school: &School, session: &Session) -> Vec<String> {
-    phase::selected(school, &session.student, &session.token)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| item.teaching_class_id)
-        .collect()
+fn snapshot(school: &School, session: &Session) -> Result<Vec<String>, String> {
+    phase::selected(school, &session.student, &session.token).map(|items| {
+        items
+            .into_iter()
+            .map(|item| item.teaching_class_id)
+            .collect()
+    })
 }
 
 fn grab_ids(plan: &Plan) -> Vec<String> {
-    plan.steps
-        .iter()
-        .filter(|step| {
-            step.op == StepOp::Check
-                || (step.op == StepOp::Add && role_of(plan, &step.teaching_class_id) == Role::Grab)
-        })
-        .map(|step| step.teaching_class_id.clone())
-        .collect()
+    let mut ids = Vec::new();
+    for step in &plan.steps {
+        let grab = step.op == StepOp::Check
+            || (step.op == StepOp::Add && role_of(plan, &step.teaching_class_id) == Role::Grab);
+        if grab && !ids.iter().any(|id| id == &step.teaching_class_id) {
+            ids.push(step.teaching_class_id.clone());
+        }
+    }
+    ids
 }
 
 fn role_of(plan: &Plan, id: &str) -> Role {
@@ -404,8 +516,44 @@ fn role_of(plan: &Plan, id: &str) -> Role {
     }
 }
 
+fn conflicts(plan: &Plan, left: &str, right: &str) -> bool {
+    plan.topology
+        .conflicts
+        .iter()
+        .any(|(a, b)| (a == left && b == right) || (a == right && b == left))
+}
+
 fn retryable(message: &str) -> bool {
-    ["未开放", "请等待", "处理中", "超时", "稍后"]
+    [
+        "未开放",
+        "不在开放",
+        "请等待",
+        "处理中",
+        "还没有处理",
+        "超时",
+        "稍后",
+        "请稍",
+        "繁忙",
+        "提交选课失败",
+        "提交志愿失败",
+        "退选失败",
+        "查询处理进度失败",
+        "读取课容量失败",
+        "网络",
+        "连接",
+    ]
+    .iter()
+    .any(|item| message.contains(item))
+}
+
+fn already_held(message: &str) -> bool {
+    ["已经存在选课结果", "不能重复", "已选该", "已经选过", "重复提交"]
+        .iter()
+        .any(|item| message.contains(item))
+}
+
+fn already_dropped(message: &str) -> bool {
+    ["找不到该教学班", "未选该", "没有该志愿", "没有选课结果"]
         .iter()
         .any(|item| message.contains(item))
 }

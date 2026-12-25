@@ -67,6 +67,7 @@ struct Solver<'a> {
     role: HashMap<String, Role>,
     restore: HashMap<String, String>,
     allow_empty: HashSet<String>,
+    intentional_empty: HashSet<String>,
     must_improve: HashSet<String>,
     start: Schedule,
 }
@@ -206,6 +207,7 @@ impl<'a> Solver<'a> {
             role: HashMap::new(),
             restore: HashMap::new(),
             allow_empty: topology.allow_empty.iter().cloned().collect(),
+            intentional_empty: HashSet::new(),
             must_improve: HashSet::new(),
             start,
         };
@@ -384,8 +386,9 @@ impl<'a> Solver<'a> {
                         .iter()
                         .any(|node| group_of(node) == *group && node.target)
             });
-            if !has_grab || intentional_empty {
+            if intentional_empty {
                 self.allow_empty.insert(group.clone());
+                self.intentional_empty.insert(group.clone());
             }
             let improve = has_grab
                 && self.topology.nodes.iter().any(|node| {
@@ -544,7 +547,8 @@ impl<'a> Solver<'a> {
             .iter()
             .map(|group| match hold.get(group) {
                 Some(id) => *self.rank.get(id).unwrap_or(&999),
-                None if self.allow_empty.contains(group) => 0,
+                None if self.intentional_empty.contains(group) => 0,
+                None if self.allow_empty.contains(group) => 50000,
                 None => 100000,
             })
             .collect()
@@ -1017,7 +1021,7 @@ fn normalize(topology: &mut Topology) {
             .filter(|node| node.target && !node.selected)
             .map(|node| node.teaching_class_id.clone())
             .collect();
-        if !to.is_empty() {
+        if !from.is_empty() || !to.is_empty() {
             topology.bundles.push(Bundle {
                 id: "auto".to_string(),
                 from,

@@ -66,10 +66,7 @@ impl JobStatus {
     }
 
     pub fn can_start(self) -> bool {
-        matches!(
-            self,
-            Self::Paused | Self::Failed | Self::Cancelled | Self::Succeeded
-        )
+        matches!(self, Self::Paused | Self::Failed | Self::Cancelled)
     }
 
     pub fn can_delete(self) -> bool {
@@ -223,8 +220,12 @@ fn open() -> Result<Connection, String> {
         let _ = std::fs::create_dir_all(dir);
     }
     let conn = Connection::open(&path).map_err(|err| format!("打开 Cache.db 失败: {err}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|err| format!("设置 Cache.db 等待失败: {err}"))?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS cache (
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS cache (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
             updated_at INTEGER NOT NULL
