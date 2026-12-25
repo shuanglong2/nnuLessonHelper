@@ -373,7 +373,8 @@ fn next_rush_open_ms(session: &Session) -> Option<i64> {
     store::list_jobs()
         .into_iter()
         .filter(|job| {
-            job.kind == JobKind::Rush && matches!(job.status, JobStatus::Queued | JobStatus::Waiting)
+            job.kind == JobKind::Rush
+                && matches!(job.status, JobStatus::Queued | JobStatus::Waiting)
         })
         .filter_map(|job| resolve_open_ms(&job, session))
         .min()

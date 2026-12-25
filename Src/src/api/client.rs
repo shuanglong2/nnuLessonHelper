@@ -602,11 +602,7 @@ impl School {
             .filter(|item| !item.is_empty())
             .or_else(|| {
                 let text = first_text(&value, &["currentTime", "nowTime", "sysTime"]);
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(text)
-                }
+                if text.is_empty() { None } else { Some(text) }
             })
             .ok_or_else(|| "选课系统没有返回当前时间".to_string())?;
         let begin = batch
