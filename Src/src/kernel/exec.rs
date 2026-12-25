@@ -559,12 +559,7 @@ fn already_held(message: &str) -> bool {
 }
 
 fn already_dropped(message: &str) -> bool {
-    [
-        "找不到该教学班",
-        "未选该",
-        "没有该志愿",
-        "没有选课结果",
-    ]
-    .iter()
-    .any(|item| message.contains(item))
+    ["找不到该教学班", "未选该", "没有该志愿", "没有选课结果"]
+        .iter()
+        .any(|item| message.contains(item))
 }
