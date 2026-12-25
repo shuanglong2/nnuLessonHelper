@@ -230,7 +230,8 @@ fn recover_interrupted() {
     for mut job in store::list_jobs() {
         if job.status == JobStatus::Running {
             job.status = JobStatus::Failed;
-            job.message = "上次执行中断, 课表可能已部分变更, 请先核对手动页再重新入队".to_string();
+            job.message =
+                "上次执行中断, 课表可能已部分变更, 请先核对手动页再重新入队".to_string();
             store::put_job(&job);
         }
     }
