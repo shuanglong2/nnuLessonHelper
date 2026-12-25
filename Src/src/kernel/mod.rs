@@ -2,7 +2,7 @@ mod exec;
 mod model;
 mod solver;
 
-pub use exec::{check_ready, execute};
+pub use exec::{check_ready, execute, execute_rush};
 pub use model::{
     Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
 };

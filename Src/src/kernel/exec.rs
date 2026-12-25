@@ -8,7 +8,58 @@ use crate::phase::{self, SelectPhase};
 const TRANSIENT_LIMIT: Duration = Duration::from_secs(60);
 const RETRY_WAIT: Duration = Duration::from_millis(100);
 
+pub fn execute_rush(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    offset_ms: i64,
+    open_at_ms: i64,
+) -> ExecReport {
+    execute_with(
+        school,
+        session,
+        plan,
+        Pace::Rush {
+            offset_ms,
+            deadline_ms: open_at_ms + 10_000,
+        },
+    )
+}
+
 pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
+    execute_with(school, session, plan, Pace::Normal)
+}
+
+#[derive(Clone, Copy)]
+enum Pace {
+    Normal,
+    Rush { offset_ms: i64, deadline_ms: i64 },
+}
+
+impl Pace {
+    fn retry_wait(self) -> Duration {
+        match self {
+            Self::Normal => RETRY_WAIT,
+            Self::Rush { .. } => Duration::from_millis(50),
+        }
+    }
+
+    fn expired(self) -> bool {
+        match self {
+            Self::Normal => false,
+            Self::Rush {
+                offset_ms,
+                deadline_ms,
+            } => local_ms() + offset_ms > deadline_ms,
+        }
+    }
+
+    fn rush(self) -> bool {
+        matches!(self, Self::Rush { .. })
+    }
+}
+
+fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> ExecReport {
     let mut log = Vec::new();
     if !plan.success {
         return ExecReport {
@@ -28,7 +79,7 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
             log,
         };
     }
-    if !session.student.can_select {
+    if !pace.rush() && !session.student.can_select {
         return ExecReport {
             ok: false,
             message: "当前轮次不可选".to_string(),
@@ -52,12 +103,12 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
         }
     };
     for (index, step) in plan.steps.iter().enumerate() {
-        match run_step(school, session, plan, step, &mut held, &mut log) {
+        match run_step(school, session, plan, step, &mut held, &mut log, pace) {
             Ok(()) => {}
             Err(err) => {
                 log.push(format!("第 {} 步失败: {err}", index + 1));
                 if step.op == StepOp::Add {
-                    match try_failover(school, session, plan, step, &mut held, &mut log) {
+                    match try_failover(school, session, plan, step, &mut held, &mut log, pace) {
                         Failover::Grab => continue,
                         Failover::Safe(id) => {
                             return ExecReport {
@@ -71,7 +122,7 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
                         Failover::None => {}
                     }
                 }
-                let recovered = rollback(school, session, plan, &mut log);
+                let recovered = rollback(school, session, plan, &mut log, pace);
                 return ExecReport {
                     ok: false,
                     message: if recovered {
@@ -179,6 +230,7 @@ fn run_step(
     step: &PlanStep,
     held: &mut Vec<String>,
     log: &mut Vec<String>,
+    pace: Pace,
 ) -> Result<(), String> {
     match step.op {
         StepOp::Check => {
@@ -186,8 +238,8 @@ fn run_step(
                 log.push(format!("{} 已在课表, 跳过检查", step.teaching_class_id));
                 return Ok(());
             }
-            if SelectPhase::of(&session.student) == SelectPhase::Direct {
-                wait_free(school, session, &step.teaching_class_id)?;
+            if !pace.rush() && SelectPhase::of(&session.student) == SelectPhase::Direct {
+                wait_free(school, session, &step.teaching_class_id, pace)?;
             }
             if let Err(err) =
                 school.can_choose(&session.student, &session.token, &step.teaching_class_id)
@@ -204,8 +256,10 @@ fn run_step(
                 log.push(format!("{} 已不在课表, 跳过退课", step.teaching_class_id));
                 return Ok(());
             }
-            recheck_before_delete(school, session, plan, &step.teaching_class_id)?;
-            kernel_drop(school, session, &step.teaching_class_id)?;
+            if !pace.rush() {
+                recheck_before_delete(school, session, plan, &step.teaching_class_id)?;
+            }
+            kernel_drop(school, session, &step.teaching_class_id, pace)?;
             *held = snapshot(school, session)?;
             log.push(step.note.clone());
             Ok(())
@@ -215,7 +269,7 @@ fn run_step(
                 log.push(format!("{} 已在课表, 跳过选课", step.teaching_class_id));
                 return Ok(());
             }
-            add_class(school, session, plan, &step.teaching_class_id)?;
+            add_class(school, session, plan, &step.teaching_class_id, pace)?;
             *held = snapshot(school, session)?;
             log.push(step.note.clone());
             Ok(())
@@ -230,6 +284,7 @@ fn try_failover(
     step: &PlanStep,
     held: &mut Vec<String>,
     log: &mut Vec<String>,
+    pace: Pace,
 ) -> Failover {
     for alt in &step.failover {
         if held.iter().any(|id| id == &alt.teaching_class_id) {
@@ -239,7 +294,7 @@ fn try_failover(
             };
         }
         log.push(format!("尝试 {}", alt.note));
-        if add_class(school, session, plan, &alt.teaching_class_id).is_ok() {
+        if add_class(school, session, plan, &alt.teaching_class_id, pace).is_ok() {
             if let Ok(ids) = snapshot(school, session) {
                 *held = ids;
             }
@@ -253,7 +308,13 @@ fn try_failover(
     Failover::None
 }
 
-fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<String>) -> bool {
+fn rollback(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    log: &mut Vec<String>,
+    pace: Pace,
+) -> bool {
     let scope: Vec<String> = plan
         .topology
         .nodes
@@ -282,7 +343,7 @@ fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<Strin
         if original.iter().any(|item| item == id) {
             continue;
         }
-        match kernel_drop(school, session, id) {
+        match kernel_drop(school, session, id, pace) {
             Ok(_) => log.push(format!("回退撤掉新班 {id}")),
             Err(err) => {
                 ok = false;
@@ -296,14 +357,14 @@ fn rollback(school: &School, session: &Session, plan: &Plan, log: &mut Vec<Strin
         if now.iter().any(|item| item == id) {
             continue;
         }
-        match add_class(school, session, plan, id) {
+        match add_class(school, session, plan, id, pace) {
             Ok(()) => {
                 log.push(format!("恢复原课 {id}"));
                 now.push(id.clone());
             }
             Err(err) => {
                 log.push(format!("恢复原课 {id} 失败: {err}"));
-                if restore_fallback(school, session, plan, id, &mut now, log) {
+                if restore_fallback(school, session, plan, id, &mut now, log, pace) {
                     log.push(format!("原课 {id} 改用回退课"));
                 } else {
                     ok = false;
@@ -321,6 +382,7 @@ fn restore_fallback(
     original: &str,
     now: &mut Vec<String>,
     log: &mut Vec<String>,
+    pace: Pace,
 ) -> bool {
     let group = plan
         .topology
@@ -342,7 +404,7 @@ fn restore_fallback(
         if now.iter().any(|id| id == &node.teaching_class_id) {
             return true;
         }
-        if add_class(school, session, plan, &node.teaching_class_id).is_ok() {
+        if add_class(school, session, plan, &node.teaching_class_id, pace).is_ok() {
             now.push(node.teaching_class_id.clone());
             log.push(format!("稳妥恢复回退 {}", node.teaching_class_id));
             return true;
@@ -394,15 +456,24 @@ fn recheck_before_delete(
     Err(format!("{dropping} 退课前待抢班已无空位"))
 }
 
-fn wait_free(school: &School, session: &Session, teaching_class_id: &str) -> Result<(), String> {
+fn wait_free(
+    school: &School,
+    session: &Session,
+    teaching_class_id: &str,
+    pace: Pace,
+) -> Result<(), String> {
     let started = Instant::now();
     loop {
         match school.class_free(&session.student, &session.token, teaching_class_id) {
             Ok(true) => return Ok(()),
-            Ok(false) if started.elapsed() < TRANSIENT_LIMIT => thread::sleep(RETRY_WAIT),
+            Ok(false) if !pace.expired() && started.elapsed() < TRANSIENT_LIMIT => {
+                thread::sleep(pace.retry_wait());
+            }
             Ok(false) => return Err(format!("{teaching_class_id} 已满, 不能开始退课")),
-            Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
-                thread::sleep(RETRY_WAIT);
+            Err(err)
+                if retryable(&err) && !pace.expired() && started.elapsed() < TRANSIENT_LIMIT =>
+            {
+                thread::sleep(pace.retry_wait());
             }
             Err(err) => return Err(err),
         }
@@ -414,6 +485,7 @@ fn add_class(
     session: &Session,
     plan: &Plan,
     teaching_class_id: &str,
+    pace: Pace,
 ) -> Result<(), String> {
     if snapshot(school, session)
         .ok()
@@ -431,11 +503,23 @@ fn add_class(
         .unwrap_or(crate::api::CourseKind::Recommend);
     let started = Instant::now();
     loop {
-        match school.kernel_add(&session.student, &session.token, kind, teaching_class_id) {
+        if pace.expired() {
+            return Err("超过开放时间 10 秒, 停止抢课".to_string());
+        }
+        let result = if pace.rush() {
+            school.rush_add(&session.student, &session.token, kind, teaching_class_id)
+        } else {
+            school.kernel_add(&session.student, &session.token, kind, teaching_class_id)
+        };
+        match result {
             Ok(_) => return Ok(()),
             Err(err) if already_held(&err) => return Ok(()),
+            Err(err) if pace.rush() && rush_fatal(&err) => return Err(err),
+            Err(_) if pace.rush() && !pace.expired() => {
+                thread::sleep(pace.retry_wait());
+            }
             Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
-                thread::sleep(RETRY_WAIT);
+                thread::sleep(pace.retry_wait());
             }
             Err(err) => return Err(err),
         }
@@ -446,6 +530,7 @@ fn kernel_drop(
     school: &School,
     session: &Session,
     teaching_class_id: &str,
+    pace: Pace,
 ) -> Result<String, String> {
     if snapshot(school, session)
         .ok()
@@ -455,16 +540,28 @@ fn kernel_drop(
     }
     let started = Instant::now();
     loop {
-        match school.delete_volunteer(
-            &session.student,
-            &session.token,
-            teaching_class_id,
-            phase::SelectPhase::of(&session.student).drop_ok(),
-        ) {
+        if pace.expired() {
+            return Err("超过开放时间 10 秒, 停止抢课".to_string());
+        }
+        let result = if pace.rush() {
+            school.rush_drop(&session.student, &session.token, teaching_class_id)
+        } else {
+            school.delete_volunteer(
+                &session.student,
+                &session.token,
+                teaching_class_id,
+                phase::SelectPhase::of(&session.student).drop_ok(),
+            )
+        };
+        match result {
             Ok(message) => return Ok(message),
             Err(err) if already_dropped(&err) => return Ok("已不在课表".to_string()),
+            Err(err) if pace.rush() && rush_fatal(&err) => return Err(err),
+            Err(_) if pace.rush() && !pace.expired() => {
+                thread::sleep(pace.retry_wait());
+            }
             Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
-                thread::sleep(RETRY_WAIT);
+                thread::sleep(pace.retry_wait());
             }
             Err(err) => return Err(err),
         }
@@ -521,6 +618,30 @@ fn conflicts(plan: &Plan, left: &str, right: &str) -> bool {
         .conflicts
         .iter()
         .any(|(a, b)| (a == left && b == right) || (a == right && b == left))
+}
+
+fn rush_fatal(message: &str) -> bool {
+    [
+        "已满",
+        "人数已满",
+        "课容量",
+        "超过课容量",
+        "无名额",
+        "冲突",
+        "时间冲突",
+        "学分",
+        "门数",
+        "限选",
+    ]
+    .iter()
+    .any(|item| message.contains(item))
+}
+
+fn local_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn retryable(message: &str) -> bool {

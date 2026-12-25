@@ -99,6 +99,7 @@ pub struct Student {
     pub term_label: String,
     pub begin_time: String,
     pub end_time: String,
+    pub current_time: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,7 +566,149 @@ impl School {
             end_time: batch
                 .map(|item| first_text(item, &["endTime"]))
                 .unwrap_or_default(),
+            current_time: batch
+                .map(|item| first_text(item, &["currentTime", "nowTime", "sysTime"]))
+                .unwrap_or_default(),
         })
+    }
+
+    pub fn keepalive(&self, student: &Student, token: &str) -> Result<(), String> {
+        let query = CourseQuery {
+            kind: CourseKind::Recommend,
+            page: 0,
+            conflict: "2".to_string(),
+            capacity: "2".to_string(),
+            ..CourseQuery::default()
+        };
+        self.courses(student, token, &query).map(|_| ())
+    }
+
+    pub fn school_clock(&self, student: &Student, token: &str) -> Result<(String, String), String> {
+        if !student.current_time.trim().is_empty() {
+            return Ok((student.current_time.clone(), student.begin_time.clone()));
+        }
+        self.batch_clock()
+    }
+
+    pub fn batch_clock(&self) -> Result<(String, String), String> {
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/batch.do?timestamp={}",
+            now_ms()
+        );
+        let value = self.get_json(&url, None)?;
+        let batch = first_batch(&value);
+        let current = batch
+            .map(|item| first_text(item, &["currentTime", "nowTime", "sysTime"]))
+            .filter(|item| !item.is_empty())
+            .or_else(|| {
+                let text = first_text(&value, &["currentTime", "nowTime", "sysTime"]);
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            })
+            .ok_or_else(|| "选课系统没有返回当前时间".to_string())?;
+        let begin = batch
+            .map(|item| first_text(item, &["beginTime", "startTime"]))
+            .unwrap_or_default();
+        Ok((current, begin))
+    }
+
+    pub fn rush_add(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+    ) -> Result<String, String> {
+        let phase = crate::phase::SelectPhase::of(student);
+        let mut data = serde_json::json!({
+            "operationType": "1",
+            "studentCode": student.number,
+            "electiveBatchCode": student.batch_code,
+            "teachingClassId": teaching_class_id,
+            "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
+            "campus": student.campus,
+            "teachingClassType": kind.code(),
+        });
+        if phase == crate::phase::SelectPhase::Preselect {
+            data["chooseVolunteer"] = serde_json::json!("1");
+        }
+        let add = serde_json::json!({ "data": data });
+        let value = self
+            .send(
+                self.http
+                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                    .timeout(std::time::Duration::from_secs(2))
+                    .header("token", token)
+                    .form(&[("addParam", add.to_string())]),
+            )
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("提交选课失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
+        }
+        self.rush_poll(student, token, phase.choose_ok())
+    }
+
+    pub fn rush_drop(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<String, String> {
+        let phase = crate::phase::SelectPhase::of(student);
+        let delete = serde_json::json!({
+            "data": {
+                "operationType": "2",
+                "studentCode": student.number,
+                "electiveBatchCode": student.batch_code,
+                "teachingClassId": teaching_class_id,
+                "isMajor": "1",
+            }
+        });
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/deleteVolunteer.do?timestamp={}",
+            now_ms()
+        );
+        let value: Value = self
+            .send(
+                self.http
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(2))
+                    .header("token", token)
+                    .query(&[("deleteParam", delete.to_string())]),
+            )
+            .and_then(|response| response.json())
+            .map_err(|err| format!("退选失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
+        }
+        self.rush_poll(student, token, phase.drop_ok())
+    }
+
+    fn rush_poll(&self, student: &Student, token: &str, ok: &str) -> Result<String, String> {
+        for _ in 0..40 {
+            let status = self
+                .send(
+                    self.http
+                        .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
+                        .timeout(std::time::Duration::from_secs(2))
+                        .header("token", token)
+                        .form(&[("studentCode", student.number.as_str())]),
+                )
+                .and_then(|response| response.json::<Value>())
+                .map_err(|err| format!("查询处理进度失败: {err}"))?;
+            match status["code"].as_str() {
+                Some("1") => return Ok(ok.to_string()),
+                Some("-1") => {
+                    return Err(status["msg"].as_str().unwrap_or("操作失败").to_string());
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        Err("处理中".to_string())
     }
 
     fn enter_elective(&self, student: &Student, token: &str) -> Result<(), String> {
@@ -1413,6 +1556,72 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+pub fn parse_school_time(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let (date, time) = value.split_once(' ')?;
+    let mut date_parts = date.split('-');
+    let year = date_parts.next()?.parse::<i32>().ok()?;
+    let month = date_parts.next()?.parse::<u32>().ok()?;
+    let day = date_parts.next()?.parse::<u32>().ok()?;
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second = time_parts
+        .next()
+        .map(|part| part.parse::<i64>().ok())
+        .unwrap_or(Some(0))?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - 8 * 3600)
+}
+
+pub fn session_expired(message: &str) -> bool {
+    [
+        "未登录",
+        "请登录",
+        "请先登录",
+        "登录失效",
+        "登录超时",
+        "重新登录",
+        "会话失效",
+        "身份不一致",
+        "302",
+    ]
+    .iter()
+    .any(|item| message.contains(item))
+}
+
+fn first_batch(value: &Value) -> Option<&Value> {
+    value["data"]
+        .as_array()
+        .and_then(|items| items.first())
+        .or_else(|| value["dataList"].as_array().and_then(|items| items.first()))
+        .or_else(|| {
+            value["data"]["electiveBatchList"]
+                .as_array()
+                .and_then(|items| items.first())
+        })
+        .or_else(|| value.get("data").filter(|item| item.is_object()))
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let mut year = year as i64;
+    let month = month as i64;
+    if month <= 2 {
+        year -= 1;
+    }
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }
 
 fn text(value: &Value, key: &str) -> String {

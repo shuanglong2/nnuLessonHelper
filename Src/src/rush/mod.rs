@@ -6,18 +6,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::api::{School, Session};
+use crate::api::{self, School, Session};
 use crate::auth;
 use crate::kernel::{self, Plan, WatchSpec};
 use crate::paths;
 use crate::store::{self, Job, JobKind, JobStatus};
+
+const KEEPALIVE_MS: i64 = 30_000;
+const PREPARE_AHEAD_MS: i64 = 60_000;
+const FIRE_AHEAD_MS: i64 = 1_000;
+const RUSH_TAIL_MS: i64 = 10_000;
 
 pub fn ready() -> bool {
     true
 }
 
 pub fn note() -> &'static str {
-    "抢课到点后把计划交给 Kernel 顺序执行"
+    "按选课系统时间保活, 开放前 1 秒起每 0.05 秒提交选课"
 }
 
 pub fn enqueue(plan: Plan, open_at: Option<i64>) -> Job {
@@ -51,8 +56,70 @@ pub fn enqueue_job(
     job
 }
 
-pub fn tick(school: &School, session: &Session, watch_clock: &mut HashMap<String, u128>) {
-    let now = store::now_secs();
+struct SchoolClock {
+    offset_ms: i64,
+    ready: bool,
+}
+
+impl SchoolClock {
+    fn new() -> Self {
+        Self {
+            offset_ms: 0,
+            ready: false,
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        local_ms() + self.offset_ms
+    }
+
+    fn sync(&mut self, school: &School, session: &mut Session) -> Result<(), String> {
+        let t0 = local_ms();
+        school.refresh_student(session)?;
+        let t1 = local_ms();
+        let (current, _) = school.school_clock(&session.student, &session.token)?;
+        let Some(stamp) = api::parse_school_time(&current) else {
+            return Err("选课系统当前时间无法解析".to_string());
+        };
+        self.offset_ms = stamp * 1000 - (t0 + t1) / 2;
+        self.ready = true;
+        Ok(())
+    }
+
+    fn align_second(&mut self, school: &School, session: &mut Session) -> Result<(), String> {
+        self.sync(school, session)?;
+        let start = local_ms();
+        let mut last = session.student.current_time.clone();
+        if last.trim().is_empty() {
+            last = school.batch_clock()?.0;
+        }
+        while local_ms().saturating_sub(start) < 2_000 {
+            thread::sleep(Duration::from_millis(40));
+            let current = match school.refresh_student(session) {
+                Ok(()) if !session.student.current_time.trim().is_empty() => {
+                    session.student.current_time.clone()
+                }
+                _ => school.batch_clock()?.0,
+            };
+            if current != last {
+                if let Some(stamp) = api::parse_school_time(&current) {
+                    self.offset_ms = stamp * 1000 - local_ms();
+                    self.ready = true;
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn tick(
+    school: &School,
+    session: &Session,
+    clock: &SchoolClock,
+    watch_clock: &mut HashMap<String, u128>,
+) {
+    let now_ms = clock.now_ms();
     let mut jobs = store::list_jobs();
     jobs.sort_by_key(|job| job.created_at);
     for mut job in jobs {
@@ -74,15 +141,14 @@ pub fn tick(school: &School, session: &Session, watch_clock: &mut HashMap<String
             store::put_job(&job);
             continue;
         }
-        if let Some(open_at) = job.open_at {
-            if now + 5 < open_at {
-                if !mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始") {
+        let open_at_ms = resolve_open_ms(&job, session);
+        if job.kind == JobKind::Watch {
+            if let Some(open_at) = job.open_at {
+                if now_ms + 5_000 < open_at * 1000 {
+                    mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始");
                     continue;
                 }
-                continue;
             }
-        }
-        if job.kind == JobKind::Watch {
             let spec = job.watch.clone().unwrap_or_default();
             let interval = spec.interval_ms.max(500) as u128;
             let stamp = now_millis();
@@ -103,6 +169,15 @@ pub fn tick(school: &School, session: &Session, watch_clock: &mut HashMap<String
                 mark_waiting(&mut job, &err);
                 continue;
             }
+        } else if let Some(open_at_ms) = open_at_ms {
+            if now_ms + FIRE_AHEAD_MS < open_at_ms {
+                let remain = ((open_at_ms - now_ms) / 1000).max(0);
+                mark_waiting(
+                    &mut job,
+                    &format!("等待选课系统开放, 还剩 {remain} 秒, 开放前 1 秒开始提交"),
+                );
+                continue;
+            }
         } else if let Err(err) = kernel::check_ready(school, session, &job.plan, true, true) {
             mark_waiting(&mut job, &err);
             continue;
@@ -116,9 +191,25 @@ pub fn tick(school: &School, session: &Session, watch_clock: &mut HashMap<String
         }
         job = fresh;
         job.status = JobStatus::Running;
-        job.message = "Kernel 正在执行".to_string();
+        job.message = if job.kind == JobKind::Rush {
+            "按选课系统时间开始抢课".to_string()
+        } else {
+            "Kernel 正在执行".to_string()
+        };
         store::put_job(&job);
-        let report = kernel::execute(school, session, &job.plan);
+        let report = if job.kind == JobKind::Rush {
+            if let Some(open_at_ms) = open_at_ms {
+                if clock.now_ms() <= open_at_ms + RUSH_TAIL_MS {
+                    kernel::execute_rush(school, session, &job.plan, clock.offset_ms, open_at_ms)
+                } else {
+                    kernel::execute(school, session, &job.plan)
+                }
+            } else {
+                kernel::execute(school, session, &job.plan)
+            }
+        } else {
+            kernel::execute(school, session, &job.plan)
+        };
         job.log = report.log;
         job.message = report.message.clone();
         job.status = if report.ok {
@@ -146,6 +237,10 @@ pub fn run_loop(once: bool) {
     });
     let mut live: Option<(School, Session)> = None;
     let mut watch_clock = HashMap::new();
+    let mut clock = SchoolClock::new();
+    let mut last_keepalive = 0i64;
+    let mut aligned_open: Option<i64> = None;
+    let mut aligned_edge = false;
     loop {
         write_alive();
         if paths::daemon_stop_path().is_file() {
@@ -156,7 +251,63 @@ pub fn run_loop(once: bool) {
         match refresh_live(&mut live) {
             Ok(()) => {
                 if let Some((school, session)) = live.as_mut() {
-                    tick(school, session, &mut watch_clock);
+                    if !clock.ready {
+                        if let Err(err) = clock.sync(school, session) {
+                            eprintln!("同步选课系统时间失败: {err}");
+                            if api::session_expired(&err) || err.contains("读取学籍失败") {
+                                *live = None;
+                                continue;
+                            }
+                        }
+                    }
+                    let rush_open = next_rush_open_ms(session);
+                    let now_ms = clock.now_ms();
+                    let preparing = rush_open
+                        .is_some_and(|open| now_ms >= open - PREPARE_AHEAD_MS && now_ms < open);
+                    if preparing {
+                        if aligned_open != rush_open {
+                            if let Err(err) = clock.sync(school, session) {
+                                eprintln!("准备阶段同步时间失败: {err}");
+                            }
+                            if let Some(open) = rush_open {
+                                aligned_open = Some(open);
+                                aligned_edge = false;
+                                mark_rush_prepare(open, clock.now_ms());
+                            }
+                        }
+                        if let Some(open) = rush_open {
+                            let now = clock.now_ms();
+                            if !aligned_edge && now >= open - 3_000 && now < open - FIRE_AHEAD_MS {
+                                let _ = clock.align_second(school, session);
+                                aligned_edge = true;
+                            }
+                        }
+                    } else if clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS {
+                        if let Err(err) = clock.sync(school, session) {
+                            eprintln!("同步选课系统时间失败: {err}");
+                            if api::session_expired(&err) || err.contains("读取学籍失败") {
+                                *live = None;
+                                clock.ready = false;
+                                continue;
+                            }
+                        }
+                        match school.keepalive(&session.student, &session.token) {
+                            Ok(()) => last_keepalive = clock.now_ms(),
+                            Err(err) if api::session_expired(&err) => {
+                                eprintln!("保活发现登录失效, 正在重新登录");
+                                *live = None;
+                                clock.ready = false;
+                                continue;
+                            }
+                            Err(err) => {
+                                eprintln!("保活失败: {err}");
+                                last_keepalive = clock.now_ms();
+                            }
+                        }
+                    }
+                    if let Some((school, session)) = live.as_ref() {
+                        tick(school, session, &clock, &mut watch_clock);
+                    }
                 }
             }
             Err(err) => {
@@ -166,8 +317,7 @@ pub fn run_loop(once: bool) {
         if once {
             break;
         }
-        let wait = if store::active_job_count() > 0 { 1 } else { 5 };
-        thread::sleep(Duration::from_secs(wait));
+        thread::sleep(loop_wait(&clock, live.as_ref().map(|(_, session)| session)));
     }
     stop_beat.store(true, Ordering::Relaxed);
     let _ = beat.join();
@@ -203,14 +353,62 @@ pub fn stop_daemon() {
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {
-    let stale = match live.as_mut() {
-        Some((school, session)) => school.refresh_student(session).is_err(),
-        None => true,
-    };
-    if stale {
-        *live = Some(auth::resume()?);
+    if live.is_some() {
+        return Ok(());
     }
+    *live = Some(auth::resume()?);
     Ok(())
+}
+
+fn resolve_open_ms(job: &Job, session: &Session) -> Option<i64> {
+    let live_begin = api::parse_school_time(&session.student.begin_time).map(|stamp| stamp * 1000);
+    match (job.open_at, live_begin) {
+        (Some(stamp), Some(begin)) if (stamp * 1000 - begin).abs() <= 2_000 => Some(begin),
+        (Some(stamp), _) => Some(stamp * 1000),
+        (None, begin) => begin,
+    }
+}
+
+fn next_rush_open_ms(session: &Session) -> Option<i64> {
+    store::list_jobs()
+        .into_iter()
+        .filter(|job| {
+            job.kind == JobKind::Rush && matches!(job.status, JobStatus::Queued | JobStatus::Waiting)
+        })
+        .filter_map(|job| resolve_open_ms(&job, session))
+        .min()
+}
+
+fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
+    for mut job in store::list_jobs() {
+        if job.kind != JobKind::Rush {
+            continue;
+        }
+        if !matches!(job.status, JobStatus::Queued | JobStatus::Waiting) {
+            continue;
+        }
+        let remain = ((open_ms - now_ms) / 1000).max(0);
+        job.status = JobStatus::Waiting;
+        job.message = format!("开放前 1 分钟已停止保活, 准备抢课, 还剩 {remain} 秒");
+        store::put_job(&job);
+    }
+}
+
+fn loop_wait(clock: &SchoolClock, session: Option<&Session>) -> Duration {
+    let Some(session) = session else {
+        return Duration::from_secs(5);
+    };
+    let Some(open) = next_rush_open_ms(session) else {
+        return Duration::from_secs(if store::active_job_count() > 0 { 1 } else { 5 });
+    };
+    let now = clock.now_ms();
+    if now >= open - 3_000 && now < open + RUSH_TAIL_MS {
+        Duration::from_millis(20)
+    } else if now >= open - PREPARE_AHEAD_MS {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(1)
+    }
 }
 
 fn mark_waiting(job: &mut Job, message: &str) -> bool {
@@ -266,4 +464,8 @@ fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+fn local_ms() -> i64 {
+    now_millis() as i64
 }
