@@ -107,8 +107,9 @@ pub struct Student {
     pub current_time: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CourseKind {
+    #[default]
     Recommend,
     Program,
     UnProgram,
@@ -265,12 +266,6 @@ pub struct CascadeCatalog {
     pub majors: Vec<MajorOption>,
 }
 
-impl Default for CourseKind {
-    fn default() -> Self {
-        CourseKind::Recommend
-    }
-}
-
 impl serde::Serialize for CourseKind {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.code())
@@ -395,6 +390,14 @@ pub struct Captcha {
     pub token: String,
     pub image: Vec<u8>,
     pub text: String,
+}
+
+struct OperateSettle<'a> {
+    teaching_class_id: &'a str,
+    add: bool,
+    value: &'a Value,
+    ok: &'a str,
+    quick: bool,
 }
 
 impl School {
@@ -702,11 +705,13 @@ impl School {
         self.settle_operate(
             student,
             token,
-            teaching_class_id,
-            true,
-            &value,
-            phase.choose_ok(),
-            true,
+            OperateSettle {
+                teaching_class_id,
+                add: true,
+                value: &value,
+                ok: phase.choose_ok(),
+                quick: true,
+            },
         )
     }
 
@@ -741,11 +746,13 @@ impl School {
         self.settle_operate(
             student,
             token,
-            teaching_class_id,
-            false,
-            &value,
-            phase.drop_ok(),
-            true,
+            OperateSettle {
+                teaching_class_id,
+                add: false,
+                value: &value,
+                ok: phase.drop_ok(),
+                quick: true,
+            },
         )
     }
 
@@ -972,7 +979,6 @@ impl School {
         teaching_class_id: &str,
         volunteer: &str,
         test_teaching_class_id: Option<&str>,
-        ok: &str,
     ) -> Result<String, String> {
         let add = add_payload(
             student,
@@ -989,7 +995,17 @@ impl School {
                 .form(&[("addParam", add.to_string())]),
             "提交志愿失败",
         )?;
-        self.settle_operate(student, token, teaching_class_id, true, &value, ok, false)
+        self.settle_operate(
+            student,
+            token,
+            OperateSettle {
+                teaching_class_id,
+                add: true,
+                value: &value,
+                ok: SelectPhase::Preselect.choose_ok(),
+                quick: false,
+            },
+        )
     }
 
     pub fn add_course(
@@ -1016,7 +1032,17 @@ impl School {
                 .form(&[("addParam", add.to_string())]),
             "提交选课失败",
         )?;
-        self.settle_operate(student, token, teaching_class_id, true, &value, ok, false)
+        self.settle_operate(
+            student,
+            token,
+            OperateSettle {
+                teaching_class_id,
+                add: true,
+                value: &value,
+                ok,
+                quick: false,
+            },
+        )
     }
 
     pub fn test_classes(
@@ -1108,7 +1134,17 @@ impl School {
                 .query(&[("deleteParam", delete.to_string())]),
             "退选失败",
         )?;
-        self.settle_operate(student, token, teaching_class_id, false, &value, ok, false)
+        self.settle_operate(
+            student,
+            token,
+            OperateSettle {
+                teaching_class_id,
+                add: false,
+                value: &value,
+                ok,
+                quick: false,
+            },
+        )
     }
 
     pub fn cascade(&self, token: &str, kind: CourseKind) -> Result<CascadeCatalog, String> {
@@ -1288,11 +1324,13 @@ impl School {
         self.settle_operate(
             student,
             token,
-            teaching_class_id,
-            true,
-            &value,
-            phase.choose_ok(),
-            false,
+            OperateSettle {
+                teaching_class_id,
+                add: true,
+                value: &value,
+                ok: phase.choose_ok(),
+                quick: false,
+            },
         )
     }
 
@@ -1376,23 +1414,19 @@ impl School {
         &self,
         student: &Student,
         token: &str,
-        teaching_class_id: &str,
-        add: bool,
-        value: &Value,
-        ok: &str,
-        quick: bool,
+        spec: OperateSettle<'_>,
     ) -> Result<String, String> {
-        let code = school_code(value);
-        let msg = school_msg(value, "");
+        let code = school_code(spec.value);
+        let msg = school_msg(spec.value, "");
         if code != "1" {
-            if add && crate::api::already_held(&msg) {
-                return Ok(ok.to_string());
+            if spec.add && crate::api::already_held(&msg) {
+                return Ok(spec.ok.to_string());
             }
-            if !add && crate::api::already_dropped(&msg) {
-                return Ok(ok.to_string());
+            if !spec.add && crate::api::already_dropped(&msg) {
+                return Ok(spec.ok.to_string());
             }
-            if self.confirm_operate(student, token, teaching_class_id, add, quick) {
-                return Ok(ok.to_string());
+            if self.confirm_operate(student, token, spec.teaching_class_id, spec.add, spec.quick) {
+                return Ok(spec.ok.to_string());
             }
             return Err(if msg.is_empty() {
                 "操作失败".to_string()
@@ -1400,7 +1434,14 @@ impl School {
                 msg
             });
         }
-        self.wait_status(student, token, teaching_class_id, add, ok, quick)
+        self.wait_status(
+            student,
+            token,
+            spec.teaching_class_id,
+            spec.add,
+            spec.ok,
+            spec.quick,
+        )
     }
 
     fn wait_status(
@@ -1566,10 +1607,7 @@ fn add_payload(
 }
 
 fn display_on(batch: Option<&Value>, key: &str) -> bool {
-    match batch.map(|item| text(item, key)) {
-        Some(value) if value == "0" => false,
-        _ => true,
-    }
+    !matches!(batch.map(|item| text(item, key)), Some(value) if value == "0")
 }
 
 fn query_content(query: &CourseQuery) -> String {
@@ -1667,10 +1705,11 @@ fn place_has_section(place: &str, section: &str) -> bool {
     for part in place.split_whitespace() {
         let digits = part.trim_start_matches('第').trim_end_matches('节');
         if let Some((start, end)) = digits.split_once('-') {
-            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) {
-                if want >= start && want <= end {
-                    return true;
-                }
+            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>())
+                && want >= start
+                && want <= end
+            {
+                return true;
             }
         } else if digits.parse::<u32>().ok() == Some(want) {
             return true;

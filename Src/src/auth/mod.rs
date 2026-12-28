@@ -17,12 +17,9 @@ pub fn resume() -> Result<(School, Session), String> {
     let saved = store::load();
     if saved.has_session() {
         let school = connect()?;
-        match school.restore(&saved.username, &saved.token, &saved.cookies) {
-            Ok(session) => {
-                let _ = store::refresh_session(&school, &session);
-                return Ok((school, session));
-            }
-            Err(_) => {}
+        if let Ok(session) = school.restore(&saved.username, &saved.token, &saved.cookies) {
+            let _ = store::refresh_session(&school, &session);
+            return Ok((school, session));
         }
     }
     if saved.has_password() {

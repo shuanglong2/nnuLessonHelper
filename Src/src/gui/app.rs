@@ -131,14 +131,16 @@ enum Page {
     Shell,
 }
 
+struct LoggedInBoot {
+    school: School,
+    session: Session,
+    selected: Vec<VolunteerItem>,
+    online: String,
+}
+
 enum BootEvent {
     Progress(f32, String),
-    LoggedIn {
-        school: School,
-        session: Session,
-        selected: Vec<VolunteerItem>,
-        online: String,
-    },
+    LoggedIn(Box<LoggedInBoot>),
     NeedLogin(String),
     Failed(String),
 }
@@ -155,14 +157,14 @@ pub(crate) enum Nav {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QueryPage {
+pub(crate) enum QueryPage {
     Name,
     Teacher,
     Time,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PersonalPage {
+pub(crate) enum PersonalPage {
     Selected,
     Unsuccessful,
     Timetable,
@@ -187,14 +189,6 @@ impl QueryPage {
             Self::Name => "名称查询",
             Self::Teacher => "老师查询",
             Self::Time => "时间查询",
-        }
-    }
-
-    fn placeholder(self) -> &'static str {
-        match self {
-            Self::Name => "输入课程名称",
-            Self::Teacher => "输入老师姓名",
-            Self::Time => "输入上课时间",
         }
     }
 }
@@ -357,12 +351,12 @@ impl AppView {
                         .unwrap_or_default();
                     let online = school.online_users().unwrap_or_else(|_| "--".to_string());
                     let _ = tx.send(BootEvent::Progress(100.0, "登录成功".to_string()));
-                    let _ = tx.send(BootEvent::LoggedIn {
+                    let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot {
                         school,
                         session,
                         selected,
                         online,
-                    });
+                    })));
                 }
                 Err(err) => {
                     let _ = tx.send(BootEvent::NeedLogin(err));
@@ -382,16 +376,17 @@ impl AppView {
                             })
                             .ok();
                         }
-                        BootEvent::LoggedIn {
-                            school,
-                            session,
-                            selected,
-                            online,
-                        } => {
+                        BootEvent::LoggedIn(boot) => {
                             this.update(cx, |this, cx| {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
-                                this.accept_session(school, session, selected, online, 0);
+                                this.accept_session(
+                                    boot.school,
+                                    boot.session,
+                                    boot.selected,
+                                    boot.online,
+                                    0,
+                                );
                                 cx.notify();
                             })
                             .ok();
@@ -627,7 +622,7 @@ impl AppView {
                                     .iter()
                                     .position(|course| course.number == number)
                             })
-                            .or_else(|| {
+                            .or({
                                 if this.course_page.courses.is_empty() {
                                     None
                                 } else {
@@ -882,15 +877,14 @@ impl AppView {
             return;
         };
         let kind = self.kind;
-        if let ConfirmAction::Add { test_id, .. } = &action {
-            if self.phase() == SelectPhase::Direct
-                && !self.test_choices.is_empty()
-                && test_id.is_empty()
-            {
-                self.status = "请先选择实验班".into();
-                cx.notify();
-                return;
-            }
+        if let ConfirmAction::Add { test_id, .. } = &action
+            && self.phase() == SelectPhase::Direct
+            && !self.test_choices.is_empty()
+            && test_id.is_empty()
+        {
+            self.status = "请先选择实验班".into();
+            cx.notify();
+            return;
         }
         self.confirm = None;
         self.test_choices.clear();
@@ -1867,10 +1861,10 @@ impl AppView {
             )
             .child(weeks)
             .child(grid);
-        if let Some(index) = self.selected_slot {
-            if let Some(slot) = self.timetable.get(index) {
-                page = page.child(slot_detail(slot));
-            }
+        if let Some(index) = self.selected_slot
+            && let Some(slot) = self.timetable.get(index)
+        {
+            page = page.child(slot_detail(slot));
         }
         if !self.unarranged.is_empty() {
             page = page.child(div().text_color(rgb(HINT)).child("未安排时间课程"));

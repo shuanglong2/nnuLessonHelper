@@ -54,6 +54,15 @@ struct ConnectDrag {
     mouse_y: f32,
 }
 
+pub struct SolveOpen {
+    pub kind: JobKind,
+    pub host: WeakEntity<AppView>,
+    pub school: Option<School>,
+    pub session: Option<Session>,
+    pub selected: Vec<VolunteerItem>,
+    pub timetable: Vec<TimetableSlot>,
+}
+
 pub struct SolveView {
     kind: JobKind,
     host: WeakEntity<AppView>,
@@ -85,27 +94,19 @@ pub struct SolveView {
 }
 
 impl SolveView {
-    pub fn new(
-        kind: JobKind,
-        host: WeakEntity<AppView>,
-        school: Option<School>,
-        session: Option<Session>,
-        selected: Vec<VolunteerItem>,
-        timetable: Vec<TimetableSlot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let begin_time = session
+    pub fn new(open: SolveOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let begin_time = open
+            .session
             .as_ref()
             .map(|session| session.student.begin_time.clone())
             .unwrap_or_default();
         Self {
-            kind,
-            host,
-            school,
-            session,
-            selected,
-            timetable,
+            kind: open.kind,
+            host: open.host,
+            school: open.school,
+            session: open.session,
+            selected: open.selected,
+            timetable: open.timetable,
             name: input(window, cx, "任务名称"),
             when: cx.new(|cx| TimePickView::new(&begin_time, window, cx)),
             node_id: input(window, cx, "教学班编号"),
@@ -263,7 +264,16 @@ impl SolveView {
                     |_, _, _| {},
                     move |bounds, _, window, _| {
                         paint_edges(
-                            bounds, pan_x, pan_y, &nodes, &conflicts, &replaces, &connect, window,
+                            EdgePaint {
+                                bounds,
+                                pan_x,
+                                pan_y,
+                                nodes: &nodes,
+                                conflicts: &conflicts,
+                                replaces: &replaces,
+                                connect: &connect,
+                            },
+                            window,
                         );
                     },
                 )
@@ -1560,68 +1570,85 @@ fn port_dot(
     dot
 }
 
-fn paint_edges(
+struct EdgePaint<'a> {
     bounds: Bounds<Pixels>,
     pan_x: f32,
     pan_y: f32,
-    nodes: &[CourseNode],
-    conflicts: &[(String, String)],
-    replaces: &[(String, String)],
-    connect: &Option<ConnectDrag>,
-    window: &mut Window,
-) {
-    let origin = bounds.origin;
-    for (left, right) in conflicts {
-        let Some(a) = nodes.iter().find(|node| node.teaching_class_id == *left) else {
+    nodes: &'a [CourseNode],
+    conflicts: &'a [(String, String)],
+    replaces: &'a [(String, String)],
+    connect: &'a Option<ConnectDrag>,
+}
+
+fn paint_edges(paint: EdgePaint<'_>, window: &mut Window) {
+    let origin = paint.bounds.origin;
+    for (left, right) in paint.conflicts {
+        let Some(a) = paint
+            .nodes
+            .iter()
+            .find(|node| node.teaching_class_id == *left)
+        else {
             continue;
         };
-        let Some(b) = nodes.iter().find(|node| node.teaching_class_id == *right) else {
+        let Some(b) = paint
+            .nodes
+            .iter()
+            .find(|node| node.teaching_class_id == *right)
+        else {
             continue;
         };
         stroke_line(
             window,
             origin,
-            a.x + pan_x,
-            a.y + pan_y + NODE_H * 0.5,
-            b.x + pan_x,
-            b.y + pan_y + NODE_H * 0.5,
+            a.x + paint.pan_x,
+            a.y + paint.pan_y + NODE_H * 0.5,
+            b.x + paint.pan_x,
+            b.y + paint.pan_y + NODE_H * 0.5,
             rgb(RED),
         );
     }
-    for (from, to) in replaces {
-        let Some(a) = nodes.iter().find(|node| node.teaching_class_id == *from) else {
+    for (from, to) in paint.replaces {
+        let Some(a) = paint
+            .nodes
+            .iter()
+            .find(|node| node.teaching_class_id == *from)
+        else {
             continue;
         };
-        let Some(b) = nodes.iter().find(|node| node.teaching_class_id == *to) else {
+        let Some(b) = paint
+            .nodes
+            .iter()
+            .find(|node| node.teaching_class_id == *to)
+        else {
             continue;
         };
-        let x1 = a.x + pan_x + NODE_W;
-        let y1 = a.y + pan_y + NODE_H * 0.5;
-        let x2 = b.x + pan_x + NODE_W;
-        let y2 = b.y + pan_y + NODE_H * 0.5;
+        let x1 = a.x + paint.pan_x + NODE_W;
+        let y1 = a.y + paint.pan_y + NODE_H * 0.5;
+        let x2 = b.x + paint.pan_x + NODE_W;
+        let y2 = b.y + paint.pan_y + NODE_H * 0.5;
         stroke_line(window, origin, x1, y1, x2, y2, rgb(HINT));
         paint_arrow(window, origin, x1, y1, x2, y2, rgb(HINT));
     }
-    if let Some(connect) = connect {
-        if let Some(node) = nodes
+    if let Some(connect) = paint.connect
+        && let Some(node) = paint
+            .nodes
             .iter()
             .find(|node| node.teaching_class_id == connect.id)
-        {
-            let x1 = if connect.kind == PortKind::Conflict {
-                node.x + pan_x
-            } else {
-                node.x + pan_x + NODE_W
-            };
-            let y1 = node.y + pan_y + NODE_H * 0.5;
-            let x2 = connect.mouse_x - f32::from(origin.x);
-            let y2 = connect.mouse_y - f32::from(origin.y);
-            let color = if connect.kind == PortKind::Conflict {
-                rgb(RED)
-            } else {
-                rgb(HINT)
-            };
-            stroke_line(window, origin, x1, y1, x2, y2, color);
-        }
+    {
+        let x1 = if connect.kind == PortKind::Conflict {
+            node.x + paint.pan_x
+        } else {
+            node.x + paint.pan_x + NODE_W
+        };
+        let y1 = node.y + paint.pan_y + NODE_H * 0.5;
+        let x2 = connect.mouse_x - f32::from(origin.x);
+        let y2 = connect.mouse_y - f32::from(origin.y);
+        let color = if connect.kind == PortKind::Conflict {
+            rgb(RED)
+        } else {
+            rgb(HINT)
+        };
+        stroke_line(window, origin, x1, y1, x2, y2, color);
     }
 }
 

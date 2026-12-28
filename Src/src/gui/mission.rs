@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::app::{AppView, HINT, LINE, TEXT};
-use super::graph::SolveView;
+use super::graph::{SolveOpen, SolveView};
 use super::quick::QuickView;
 use crate::rush;
 use crate::store::{self, Job, JobKind, JobStatus};
@@ -162,7 +162,7 @@ impl AppView {
             logs = logs.child(div().text_color(rgb(HINT)).child(line));
         }
 
-        let card = div()
+        div()
             .p_3()
             .rounded_lg()
             .border_1()
@@ -273,8 +273,7 @@ impl AppView {
                                 cx.notify();
                             })),
                     ),
-            );
-        card
+            )
     }
 
     fn open_quick_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
@@ -299,7 +298,18 @@ impl AppView {
         let options = task_window_options(title, 1280., 820., &mut *cx);
         gpui_kit::open_window(options, &mut *cx, move |window, cx| {
             cx.new(|cx| {
-                SolveView::new(kind, host, school, session, selected, timetable, window, cx)
+                SolveView::new(
+                    SolveOpen {
+                        kind,
+                        host,
+                        school,
+                        session,
+                        selected,
+                        timetable,
+                    },
+                    window,
+                    cx,
+                )
             })
         })
         .detach();

@@ -6,10 +6,10 @@ pub fn project_root() -> PathBuf {
     if let Ok(cwd) = env::current_dir() {
         starts.push(cwd);
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            starts.push(dir.to_path_buf());
-        }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        starts.push(dir.to_path_buf());
     }
     for start in starts {
         let mut current = start;

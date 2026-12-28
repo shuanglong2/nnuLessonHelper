@@ -466,7 +466,7 @@ fn restore_fallback(
             node.group == group && role_of(plan, &node.teaching_class_id) == Role::Fallback
         })
         .collect();
-    fallbacks.sort_by(|left, right| left.rank.cmp(&right.rank));
+    fallbacks.sort_by_key(|left| left.rank);
     for node in fallbacks {
         if now.iter().any(|id| id == &node.teaching_class_id) {
             return true;
@@ -516,9 +516,8 @@ fn recheck_before_delete(
         return Ok(());
     }
     for id in grabs {
-        match class_free_retry(school, session, &id) {
-            Ok(true) => return Ok(()),
-            Ok(false) | Err(_) => {}
+        if let Ok(true) = class_free_retry(school, session, &id) {
+            return Ok(());
         }
     }
     Err(format!("{dropping} 退课前待抢班已无空位"))
@@ -756,14 +755,12 @@ fn snapshot_retry_for(
     budget: Duration,
 ) -> Result<Vec<String>, String> {
     let started = Instant::now();
-    let mut last = "读取当前课表失败".to_string();
     loop {
         match snapshot(school, session) {
             Ok(ids) => return Ok(ids),
             Err(err) => {
-                last = err;
                 if pace.expired() || started.elapsed() >= budget {
-                    return Err(last);
+                    return Err(err);
                 }
                 thread::sleep(pace.retry_wait().max(Duration::from_millis(80)));
             }

@@ -457,10 +457,10 @@ impl<'a> Solver<'a> {
                     opts.push(Some(node.teaching_class_id.clone()));
                 }
             }
-            if let Some(current) = self.start.get(group) {
-                if !opts.iter().any(|item| item.as_deref() == Some(current)) {
-                    opts.push(Some(current.to_string()));
-                }
+            if let Some(current) = self.start.get(group)
+                && !opts.iter().any(|item| item.as_deref() == Some(current))
+            {
+                opts.push(Some(current.to_string()));
             }
             if opts.is_empty() {
                 opts.push(self.start.get(group).map(str::to_string));
@@ -556,10 +556,10 @@ impl<'a> Solver<'a> {
             {
                 return true;
             }
-            if let Some(current) = self.start.get(group) {
-                if bundle.to.iter().any(|id| self.conflict(id, current)) {
-                    return true;
-                }
+            if let Some(current) = self.start.get(group)
+                && bundle.to.iter().any(|id| self.conflict(id, current))
+            {
+                return true;
             }
         }
         false
@@ -790,10 +790,10 @@ impl<'a> Solver<'a> {
         let mut steps = Vec::new();
         let mut gates = BTreeSet::new();
         for group in &self.must_improve {
-            if let Some(id) = goal.get(group) {
-                if self.role_of(id) == Role::Grab {
-                    gates.insert(id.to_string());
-                }
+            if let Some(id) = goal.get(group)
+                && self.role_of(id) == Role::Grab
+            {
+                gates.insert(id.to_string());
             }
         }
         for step in path {
@@ -1166,15 +1166,15 @@ pub fn parse_meetings(place: &str) -> Vec<(u32, u32, u32)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if let Some((day, next)) = weekday_at(&chars, i) {
-            if let Some((begin, end, after)) = section_after(&chars, next) {
-                let item = (day, begin, end.max(begin));
-                if !out.contains(&item) {
-                    out.push(item);
-                }
-                i = after;
-                continue;
+        if let Some((day, next)) = weekday_at(&chars, i)
+            && let Some((begin, end, after)) = section_after(&chars, next)
+        {
+            let item = (day, begin, end.max(begin));
+            if !out.contains(&item) {
+                out.push(item);
             }
+            i = after;
+            continue;
         }
         i += 1;
     }

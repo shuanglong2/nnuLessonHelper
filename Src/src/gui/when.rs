@@ -43,10 +43,9 @@ impl TimePickView {
             state
         });
         cx.subscribe(&picker, |this, _, event: &DatePickerEvent, cx| {
-            if let DatePickerEvent::Change(_) = event {
-                this.choice = TimeChoice::Custom;
-                cx.notify();
-            }
+            let DatePickerEvent::Change(_) = event;
+            this.choice = TimeChoice::Custom;
+            cx.notify();
         })
         .detach();
         Self {

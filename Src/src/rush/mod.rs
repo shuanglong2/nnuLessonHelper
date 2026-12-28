@@ -113,7 +113,7 @@ impl SchoolClock {
     }
 }
 
-pub fn tick(
+pub(crate) fn tick(
     school: &School,
     session: &Session,
     clock: &SchoolClock,
@@ -156,11 +156,11 @@ pub fn tick(
             continue;
         }
         if job.kind == JobKind::Watch {
-            if let Some(open_at) = job.open_at {
-                if now_ms + 5_000 < open_at * 1000 {
-                    mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始");
-                    continue;
-                }
+            if let Some(open_at) = job.open_at
+                && now_ms + 5_000 < open_at * 1000
+            {
+                mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始");
+                continue;
             }
             let spec = job.watch.clone().unwrap_or_default();
             let interval = spec.interval_ms.max(500) as u128;
@@ -227,9 +227,9 @@ pub fn tick(
         job.message = report.message.clone();
         job.status = if report.ok {
             JobStatus::Succeeded
-        } else if job.kind == JobKind::Watch && watch_retry(&report.message) {
-            JobStatus::Waiting
-        } else if job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms) {
+        } else if (job.kind == JobKind::Watch && watch_retry(&report.message))
+            || (job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms))
+        {
             JobStatus::Waiting
         } else {
             JobStatus::Failed
@@ -267,12 +267,12 @@ pub fn run_loop(once: bool) {
             Ok(()) => {
                 let mut lost = false;
                 if let Some((school, session)) = live.as_mut() {
-                    if !clock.ready {
-                        if let Err(err) = clock.sync(school, session) {
-                            eprintln!("同步选课系统时间失败: {err}");
-                            if api::session_expired(&err) || err.contains("读取学籍失败") {
-                                lost = true;
-                            }
+                    if !clock.ready
+                        && let Err(err) = clock.sync(school, session)
+                    {
+                        eprintln!("同步选课系统时间失败: {err}");
+                        if api::session_expired(&err) || err.contains("读取学籍失败") {
+                            lost = true;
                         }
                     }
                     if !lost {

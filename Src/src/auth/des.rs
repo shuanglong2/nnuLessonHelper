@@ -204,11 +204,9 @@ fn init_permute(data: &[u8; 64]) -> [u8; 64] {
     let mut m = 1;
     let mut n = 0;
     for i in 0..4 {
-        let mut k = 0;
-        for j in (0..8).rev() {
+        for (k, j) in (0..8).rev().enumerate() {
             out[i * 8 + k] = data[j * 8 + m];
             out[i * 8 + k + 32] = data[j * 8 + n];
-            k += 1;
         }
         m += 2;
         n += 2;

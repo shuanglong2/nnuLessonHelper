@@ -124,7 +124,6 @@ pub fn choose(
                 teaching_class_id,
                 volunteer,
                 test_teaching_class_id,
-                phase.choose_ok(),
             ),
             SelectPhase::Direct => school.add_course(
                 student,
@@ -183,15 +182,13 @@ pub fn drop_course(
 
 fn retry_manual(mut op: impl FnMut() -> Result<String, String>) -> Result<String, String> {
     let started = std::time::Instant::now();
-    let mut last = "操作失败".to_string();
     loop {
         match op() {
             Ok(message) => return Ok(message),
             Err(err) if api::fatal(&err) || api::not_open(&err) => return Err(err),
             Err(err) if api::retryable(&err) || api::inconclusive(&err) => {
-                last = err;
                 if started.elapsed() >= std::time::Duration::from_secs(90) {
-                    return Err(last);
+                    return Err(err);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
