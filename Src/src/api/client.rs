@@ -677,14 +677,14 @@ impl School {
         Ok((current, begin))
     }
 
-    pub fn rush_add(
+    pub fn fire_add(
         &self,
         student: &Student,
         token: &str,
         kind: CourseKind,
         teaching_class_id: &str,
         test_teaching_class_id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let phase = crate::phase::SelectPhase::of(student);
         let add = add_payload(
             student,
@@ -702,17 +702,56 @@ impl School {
                 .form(&[("addParam", add.to_string())]),
             "提交选课失败",
         )?;
-        self.settle_operate(
-            student,
-            token,
-            OperateSettle {
-                teaching_class_id,
-                add: true,
-                value: &value,
-                ok: phase.choose_ok(),
-                quick: true,
-            },
-        )
+        self.fire_result(&value, true)
+    }
+
+    pub fn fire_drop(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<(), String> {
+        let delete = serde_json::json!({
+            "data": {
+                "operationType": "2",
+                "studentCode": student.number,
+                "electiveBatchCode": student.batch_code,
+                "teachingClassId": teaching_class_id,
+                "isMajor": "1",
+            }
+        });
+        let url = format!(
+            "{BASE}/sys/xsxkapp/elective/deleteVolunteer.do?timestamp={}",
+            now_ms()
+        );
+        let value = self.submit_json(
+            self.http
+                .get(url)
+                .timeout(Duration::from_secs(3))
+                .header("token", token)
+                .query(&[("deleteParam", delete.to_string())]),
+            "退选失败",
+        )?;
+        self.fire_result(&value, false)
+    }
+
+    fn fire_result(&self, value: &Value, add: bool) -> Result<(), String> {
+        let code = school_code(value);
+        let msg = school_msg(value, "");
+        if code == "1" {
+            return Ok(());
+        }
+        if add && crate::api::already_held(&msg) {
+            return Ok(());
+        }
+        if !add && crate::api::already_dropped(&msg) {
+            return Ok(());
+        }
+        Err(if msg.is_empty() {
+            "提交已发出".to_string()
+        } else {
+            msg
+        })
     }
 
     pub fn rush_drop(

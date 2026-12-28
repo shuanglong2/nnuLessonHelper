@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::kernel::{Plan, WatchSpec};
+use crate::kernel::{Plan, StepOp, WatchSpec};
 use crate::paths;
 
 pub fn db_path() -> std::path::PathBuf {
@@ -51,7 +51,7 @@ impl JobStatus {
             Self::Waiting => "等待",
             Self::Running => "执行中",
             Self::Paused => "暂停",
-            Self::Succeeded => "完成",
+            Self::Succeeded => "成功",
             Self::Failed => "失败",
             Self::Cancelled => "取消",
         }
@@ -74,6 +74,43 @@ impl JobStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobStyle {
+    Quick,
+    #[default]
+    Solve,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpStatus {
+    #[default]
+    Waiting,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+impl OpStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "等待",
+            Self::Running => "进行中",
+            Self::Succeeded => "成功",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobOp {
+    pub op: StepOp,
+    pub teaching_class_id: String,
+    pub course_number: String,
+    pub kind_label: String,
+    pub status: OpStatus,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -86,6 +123,28 @@ pub struct Job {
     pub message: String,
     pub log: Vec<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub style: JobStyle,
+    #[serde(default)]
+    pub ops: Vec<JobOp>,
+    #[serde(default)]
+    pub path: Vec<String>,
+    #[serde(default)]
+    pub before: Vec<String>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub dropped: Vec<String>,
+    #[serde(default)]
+    pub used_fallback: bool,
+}
+
+impl Job {
+    pub fn is_quick(&self) -> bool {
+        self.style == JobStyle::Quick || self.name.starts_with("快速")
+    }
 }
 
 pub fn get_json<T: DeserializeOwned>(key: &str) -> Option<T> {

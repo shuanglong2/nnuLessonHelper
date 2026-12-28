@@ -243,6 +243,22 @@ impl AppView {
         subscribe_filter(cx, &major, FilterField::Major);
         subscribe_filter(cx, &retake_type, FilterField::RetakeType);
         subscribe_filter(cx, &department, FilterField::Department);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if matches!(this.nav, Nav::Rush | Nav::Watch | Nav::Home) {
+                        this.refresh_mission();
+                        this.refresh_daemon_state();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
         Self {
             username,
             password,

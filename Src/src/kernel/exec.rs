@@ -57,6 +57,20 @@ impl Pace {
     fn rush(self) -> bool {
         matches!(self, Self::Rush { .. })
     }
+
+    fn offset_ms(self) -> i64 {
+        match self {
+            Self::Normal => 0,
+            Self::Rush { offset_ms, .. } => offset_ms,
+        }
+    }
+
+    fn deadline_ms(self) -> Option<i64> {
+        match self {
+            Self::Normal => None,
+            Self::Rush { deadline_ms, .. } => Some(deadline_ms),
+        }
+    }
 }
 
 pub fn bind_plan_kinds(plan: &mut Plan) -> Result<(), String> {
@@ -577,6 +591,27 @@ fn add_class(
     let need_test = node.is_some_and(|node| node.has_test);
     let started = Instant::now();
     let mut last_err = String::new();
+    if pace.rush() {
+        let test_id = if let Some(id) = preset_test.clone() {
+            Some(id)
+        } else if need_test {
+            school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)?
+        } else {
+            None
+        };
+        let conflict_retry = plan.steps.iter().any(|step| step.op == StepOp::Delete);
+        return crate::kernel::operate(
+            school,
+            session,
+            true,
+            teaching_class_id,
+            kind,
+            test_id.as_deref(),
+            pace.deadline_ms(),
+            pace.offset_ms(),
+            conflict_retry,
+        );
+    }
     loop {
         if !api::not_open(&last_err) && holds_now(school, session, teaching_class_id, pace) {
             return Ok(());
@@ -610,23 +645,13 @@ fn add_class(
         } else {
             None
         };
-        let result = if pace.rush() {
-            school.rush_add(
-                &session.student,
-                &session.token,
-                kind,
-                teaching_class_id,
-                test_id.as_deref(),
-            )
-        } else {
-            school.kernel_add(
-                &session.student,
-                &session.token,
-                kind,
-                teaching_class_id,
-                test_id.as_deref(),
-            )
-        };
+        let result = school.kernel_add(
+            &session.student,
+            &session.token,
+            kind,
+            teaching_class_id,
+            test_id.as_deref(),
+        );
         match result {
             Ok(_) => return Ok(()),
             Err(err) if api::already_held(&err) => return Ok(()),
@@ -668,6 +693,20 @@ fn kernel_drop(
     }
     let started = Instant::now();
     let mut last_err = String::new();
+    if pace.rush() {
+        crate::kernel::operate(
+            school,
+            session,
+            false,
+            teaching_class_id,
+            crate::api::CourseKind::Recommend,
+            None,
+            pace.deadline_ms(),
+            pace.offset_ms(),
+            false,
+        )?;
+        return Ok("已不在课表".to_string());
+    }
     loop {
         if !api::not_open(&last_err) && dropped_now(school, session, teaching_class_id, pace) {
             return Ok("已不在课表".to_string());

@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -8,10 +9,12 @@ use crate::backend;
 use crate::ipc;
 use crate::kernel::{self, Plan, WatchSpec};
 use crate::paths;
-use crate::store::{self, Job, JobKind, JobStatus};
+use crate::store::{self, Job, JobKind, JobOp, JobStatus, JobStyle, OpStatus};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static JOB_STOPS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
 
 const KEEPALIVE_MS: i64 = 30_000;
 const PREPARE_AHEAD_MS: i64 = 60_000;
@@ -41,6 +44,12 @@ pub fn enqueue_job(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    let style = if plan.name.starts_with("快速") {
+        JobStyle::Quick
+    } else {
+        JobStyle::Solve
+    };
+    let ops = job_ops(&plan);
     let job = Job {
         id: format!("{}-{nanos}", kind.label()),
         kind,
@@ -52,6 +61,14 @@ pub fn enqueue_job(
         message: "已入队, 在列队中启动".to_string(),
         log: Vec::new(),
         created_at: now,
+        style,
+        ops,
+        path: Vec::new(),
+        before: Vec::new(),
+        after: Vec::new(),
+        added: Vec::new(),
+        dropped: Vec::new(),
+        used_fallback: false,
     };
     store::put_job(&job);
     job
@@ -129,7 +146,7 @@ fn tick(
         } else {
             continue;
         }
-        if !job.status.active() || job.status == JobStatus::Running {
+        if !job.status.active() || job.status == JobStatus::Running || job_running(&job.id) {
             continue;
         }
         if !job.plan.success {
@@ -210,42 +227,27 @@ fn tick(
         } else {
             "Kernel 正在执行".to_string()
         };
+        mark_ops_running(&mut job);
         store::put_job(&job);
-        let report = if job.kind == JobKind::Rush {
-            if let Some(open_at_ms) = open_at_ms {
-                if clock.now_ms() <= open_at_ms + RUSH_TAIL_MS {
-                    kernel::execute_rush(school, session, &job.plan, clock.offset_ms, open_at_ms)
-                } else {
-                    kernel::execute(school, session, &job.plan)
-                }
-            } else {
-                kernel::execute(school, session, &job.plan)
-            }
-        } else {
-            kernel::execute(school, session, &job.plan)
-        };
-        job.log = report.log;
-        job.message = report.message.clone();
-        job.status = if report.ok {
-            JobStatus::Succeeded
-        } else if (job.kind == JobKind::Watch && watch_retry(&report.message))
-            || (job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms))
-        {
-            JobStatus::Waiting
-        } else {
-            JobStatus::Failed
-        };
-        store::put_job(&job);
+        if job.kind == JobKind::Rush {
+            spawn_rush_job(job, school.clone(), session.clone(), clock.offset_ms, open_at_ms);
+            continue;
+        }
+        let report = kernel::execute(school, session, &job.plan);
+        finish_job(job, report, clock, open_at_ms);
         return;
     }
 }
 
 pub fn request_stop() {
     STOP.store(true, Ordering::Relaxed);
+    stop_all_jobs();
+    kernel::stop_poller();
 }
 
 pub fn run_loop(once: bool) {
     STOP.store(false, Ordering::Relaxed);
+    kernel::start_poller();
     recover_interrupted();
     let mut live: Option<(School, Session)> = None;
     let mut watch_clock = HashMap::new();
@@ -488,6 +490,194 @@ fn recover_interrupted() {
             job.message = "上次执行中断, 课表可能已部分变更, 请先核对课程页再重新入队".to_string();
             store::put_job(&job);
         }
+    }
+}
+
+fn job_ops(plan: &Plan) -> Vec<JobOp> {
+    plan.steps
+        .iter()
+        .filter(|step| step.op != kernel::StepOp::Check)
+        .map(|step| {
+            let node = plan
+                .topology
+                .nodes
+                .iter()
+                .find(|node| node.teaching_class_id == step.teaching_class_id);
+            JobOp {
+                op: step.op,
+                teaching_class_id: step.teaching_class_id.clone(),
+                course_number: node
+                    .map(|node| node.course_number.clone())
+                    .unwrap_or_default(),
+                kind_label: node
+                    .map(|node| node.kind.short_label().to_string())
+                    .unwrap_or_default(),
+                status: OpStatus::Waiting,
+                message: String::new(),
+            }
+        })
+        .collect()
+}
+
+fn mark_ops_running(job: &mut Job) {
+    if job.ops.is_empty() {
+        job.ops = job_ops(&job.plan);
+    }
+    for op in &mut job.ops {
+        if op.status == OpStatus::Waiting {
+            op.status = OpStatus::Running;
+            op.message = "正在提交并确认".to_string();
+        }
+    }
+}
+
+fn job_running(id: &str) -> bool {
+    RUNNING
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|set| set.contains(id)))
+        .unwrap_or(false)
+}
+
+fn mark_running(id: &str) {
+    let mut guard = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
+    guard.get_or_insert_with(HashSet::new).insert(id.to_string());
+}
+
+fn clear_running(id: &str) {
+    if let Ok(mut guard) = RUNNING.lock()
+        && let Some(set) = guard.as_mut()
+    {
+        set.remove(id);
+    }
+}
+
+fn job_flag(id: &str) -> Arc<AtomicBool> {
+    let mut guard = JOB_STOPS.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.entry(id.to_string())
+        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+fn stop_all_jobs() {
+    if let Ok(guard) = JOB_STOPS.lock()
+        && let Some(map) = guard.as_ref()
+    {
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn spawn_rush_job(
+    job: Job,
+    school: School,
+    session: Session,
+    offset_ms: i64,
+    open_at_ms: Option<i64>,
+) {
+    mark_running(&job.id);
+    let flag = job_flag(&job.id);
+    flag.store(false, Ordering::SeqCst);
+    thread::spawn(move || {
+        let before = kernel::snapshot_ids(&school, &session);
+        let report = kernel::with_job_stop(flag, || {
+            if let Some(open_at_ms) = open_at_ms {
+                if local_ms() + offset_ms <= open_at_ms + RUSH_TAIL_MS {
+                    kernel::execute_rush(&school, &session, &job.plan, offset_ms, open_at_ms)
+                } else {
+                    kernel::execute(&school, &session, &job.plan)
+                }
+            } else {
+                kernel::execute_rush(
+                    &school,
+                    &session,
+                    &job.plan,
+                    offset_ms,
+                    local_ms() + offset_ms,
+                )
+            }
+        });
+        let after = kernel::snapshot_ids(&school, &session);
+        let mut job = store::get_job(&job.id).unwrap_or(job);
+        apply_report(&mut job, &report, before, after);
+        store::put_job(&job);
+        clear_running(&job.id);
+    });
+}
+
+fn finish_job(mut job: Job, report: kernel::ExecReport, clock: &SchoolClock, open_at_ms: Option<i64>) {
+    job.log = report.log.clone();
+    job.message = report.message.clone();
+    job.status = if report.ok {
+        JobStatus::Succeeded
+    } else if job.kind == JobKind::Watch && watch_retry(&report.message) {
+        JobStatus::Waiting
+    } else if job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms) {
+        JobStatus::Waiting
+    } else {
+        JobStatus::Failed
+    };
+    store::put_job(&job);
+}
+
+fn apply_report(job: &mut Job, report: &kernel::ExecReport, before: Vec<String>, after: Vec<String>) {
+    job.log = report.log.clone();
+    job.path = report.log.clone();
+    job.message = report.message.clone();
+    job.before = before.clone();
+    job.after = after.clone();
+    job.added = after
+        .iter()
+        .filter(|id| !before.iter().any(|item| item == *id))
+        .cloned()
+        .collect();
+    job.dropped = before
+        .iter()
+        .filter(|id| !after.iter().any(|item| item == *id))
+        .cloned()
+        .collect();
+    job.used_fallback = report.log.iter().any(|line| line.contains("回退"))
+        || report.message.contains("回退");
+    if job.ops.is_empty() {
+        job.ops = job_ops(&job.plan);
+    }
+    for op in &mut job.ops {
+        let held = after
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&op.teaching_class_id));
+        let ok = match op.op {
+            kernel::StepOp::Add => held,
+            kernel::StepOp::Delete => !held,
+            kernel::StepOp::Check => true,
+        };
+        op.status = if ok {
+            OpStatus::Succeeded
+        } else {
+            OpStatus::Failed
+        };
+        op.message = if ok {
+            op.status.label().to_string()
+        } else if report.message.is_empty() {
+            "未确认目标状态".to_string()
+        } else {
+            report.message.clone()
+        };
+    }
+    job.status = if report.ok {
+        JobStatus::Succeeded
+    } else if job.kind == JobKind::Rush
+        && (api::retryable(&report.message) || api::inconclusive(&report.message))
+        && !report.message.contains("超过开放时间")
+        && !report.message.contains("截止前仍未确认")
+    {
+        JobStatus::Waiting
+    } else {
+        JobStatus::Failed
+    };
+    if job.status == JobStatus::Succeeded && job.used_fallback {
+        job.message = format!("主选未完成, 已落到回退. {}", report.message);
     }
 }
 

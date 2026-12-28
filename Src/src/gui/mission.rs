@@ -5,12 +5,13 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::app::{AppView, HINT, LINE, TEXT};
+use super::app::{AppView, GREEN, HINT, LINE, RED, TEXT};
 use super::graph::{SolveOpen, SolveView};
 use super::quick::QuickView;
 use crate::link;
 use crate::rush;
-use crate::store::{self, Job, JobKind, JobStatus};
+use crate::kernel::StepOp;
+use crate::store::{self, Job, JobKind, JobStatus, OpStatus};
 
 pub struct MissionUi {
     pub jobs: Vec<Job>,
@@ -144,26 +145,83 @@ impl AppView {
         let delete_id = id.clone();
         let expand_id = id.clone();
         let mut steps = div().flex().flex_col().gap_1();
-        let step_limit = if expanded {
-            job.plan.steps.len()
+        if job.is_quick() && !job.ops.is_empty() {
+            for op in &job.ops {
+                let title = match op.op {
+                    StepOp::Delete => "退课",
+                    StepOp::Add => "选课",
+                    StepOp::Check => "检查",
+                };
+                let info = [
+                    op.teaching_class_id.clone(),
+                    op.course_number.clone(),
+                    op.kind_label.clone(),
+                ]
+                .into_iter()
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ");
+                steps = steps.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_color(rgb(TEXT)).child(format!("{title}  {info}")))
+                        .child(
+                            div()
+                                .text_color(rgb(op_color(op.status)))
+                                .child(op.status.label()),
+                        ),
+                );
+                if !op.message.is_empty() && op.status == OpStatus::Failed {
+                    steps = steps.child(div().text_color(rgb(HINT)).child(op.message.clone()));
+                }
+            }
         } else {
-            job.plan.steps.len().min(4)
-        };
-        for (index, step) in job.plan.steps.iter().take(step_limit).enumerate() {
-            steps = steps.child(div().text_color(rgb(TEXT)).child(format!(
-                "{}. {}  {}  {}",
-                index + 1,
-                step.op.label(),
-                step.teaching_class_id,
-                step.note
-            )));
-        }
-        if !expanded && job.plan.steps.len() > 4 {
-            steps = steps.child(
-                div()
-                    .text_color(rgb(HINT))
-                    .child(format!("还有 {} 步, 展开后查看", job.plan.steps.len() - 4)),
-            );
+            let step_limit = if expanded {
+                job.plan.steps.len()
+            } else {
+                job.plan.steps.len().min(4)
+            };
+            for (index, step) in job.plan.steps.iter().take(step_limit).enumerate() {
+                steps = steps.child(div().text_color(rgb(TEXT)).child(format!(
+                    "{}. {}  {}  {}",
+                    index + 1,
+                    step.op.label(),
+                    step.teaching_class_id,
+                    step.note
+                )));
+            }
+            if !expanded && job.plan.steps.len() > 4 {
+                steps = steps.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child(format!("还有 {} 步, 展开后查看", job.plan.steps.len() - 4)),
+                );
+            }
+            if matches!(job.status, JobStatus::Succeeded | JobStatus::Failed) {
+                if !job.path.is_empty() {
+                    steps = steps.child(div().text_color(rgb(HINT)).child("实际路径"));
+                    for line in &job.path {
+                        steps = steps.child(div().text_color(rgb(TEXT)).child(line.clone()));
+                    }
+                }
+                steps = steps.child(div().text_color(rgb(HINT)).child(format!(
+                    "开始 [{}]    结束 [{}]",
+                    job.before.join(", "),
+                    job.after.join(", ")
+                )));
+                if !job.added.is_empty() || !job.dropped.is_empty() {
+                    steps = steps.child(div().text_color(rgb(TEXT)).child(format!(
+                        "新增 [{}]    去掉 [{}]",
+                        job.added.join(", "),
+                        job.dropped.join(", ")
+                    )));
+                }
+                if job.used_fallback {
+                    steps = steps.child(div().text_color(rgb(HINT)).child("已使用回退路径"));
+                }
+            }
         }
         let mut logs = div().flex().flex_col().gap_1();
         let log_iter: Vec<_> = if expanded {
@@ -324,6 +382,15 @@ impl AppView {
             })
         })
         .detach();
+    }
+}
+
+fn op_color(status: OpStatus) -> u32 {
+    match status {
+        OpStatus::Succeeded => GREEN,
+        OpStatus::Failed => RED,
+        OpStatus::Running => TEXT,
+        OpStatus::Waiting => HINT,
     }
 }
 
