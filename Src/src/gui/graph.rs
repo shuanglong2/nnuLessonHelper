@@ -797,6 +797,7 @@ impl SolveView {
             y,
             course_number: class.course_number.clone(),
             full,
+            has_test: class.has_test,
             ..CourseNode::default()
         };
         fill_schedule(&mut node, &self.timetable, &class.place);
@@ -810,7 +811,8 @@ impl SolveView {
     fn load_selected(&mut self, cx: &mut Context<Self>) {
         for item in self.selected.clone() {
             let id = sanitize_id(&item.teaching_class_id);
-            if id.is_empty()
+            if item.is_test
+                || id.is_empty()
                 || self
                     .topology
                     .nodes

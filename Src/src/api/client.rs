@@ -92,10 +92,15 @@ pub struct Student {
     pub batch_name: String,
     pub batch_code: String,
     pub batch_type: String,
+    pub type_code: String,
+    pub type_name: String,
     pub campus: String,
     pub campus_name: String,
     pub strategy: String,
     pub can_select: bool,
+    pub display_sport: bool,
+    pub display_minor: bool,
+    pub display_micro: bool,
     pub term_label: String,
     pub begin_time: String,
     pub end_time: String,
@@ -111,11 +116,12 @@ pub enum CourseKind {
     Retake,
     Sport,
     Minor,
+    Micro,
     School,
 }
 
 impl CourseKind {
-    pub const ALL: [CourseKind; 8] = [
+    pub const ALL: [CourseKind; 9] = [
         CourseKind::Recommend,
         CourseKind::Program,
         CourseKind::UnProgram,
@@ -123,6 +129,7 @@ impl CourseKind {
         CourseKind::Retake,
         CourseKind::Sport,
         CourseKind::Minor,
+        CourseKind::Micro,
         CourseKind::School,
     ];
 
@@ -135,6 +142,7 @@ impl CourseKind {
             CourseKind::Retake => "CXKC",
             CourseKind::Sport => "TYKC",
             CourseKind::Minor => "FXKC",
+            CourseKind::Micro => "WZYKC",
             CourseKind::School => "QXKC",
         }
     }
@@ -148,6 +156,7 @@ impl CourseKind {
             CourseKind::Retake => "重修课程",
             CourseKind::Sport => "体育课程",
             CourseKind::Minor => "辅修课程",
+            CourseKind::Micro => "微专业课程",
             CourseKind::School => "全校课程查询",
         }
     }
@@ -161,12 +170,38 @@ impl CourseKind {
             CourseKind::Retake => "重修",
             CourseKind::Sport => "体育",
             CourseKind::Minor => "辅修",
+            CourseKind::Micro => "微专业",
             CourseKind::School => "全校",
         }
     }
 
     pub fn enabled(self) -> bool {
         true
+    }
+
+    pub fn visible(self, student: &Student) -> bool {
+        match self {
+            CourseKind::Sport => student.display_sport,
+            CourseKind::Minor => student.display_minor,
+            CourseKind::Micro => student.display_micro,
+            _ => true,
+        }
+    }
+
+    pub fn query_major(self) -> &'static str {
+        if matches!(self, CourseKind::Minor | CourseKind::Micro) {
+            "0"
+        } else {
+            "1"
+        }
+    }
+
+    pub fn add_major(self, phase: SelectPhase) -> &'static str {
+        if phase == SelectPhase::Direct {
+            "1"
+        } else {
+            self.query_major()
+        }
     }
 
     pub fn class_rows(self) -> bool {
@@ -248,6 +283,7 @@ impl<'de> serde::Deserialize<'de> for CourseKind {
             "CXKC" => CourseKind::Retake,
             "TYKC" => CourseKind::Sport,
             "FXKC" => CourseKind::Minor,
+            "WZYKC" => CourseKind::Micro,
             "QXKC" => CourseKind::School,
             _ => CourseKind::Recommend,
         })
@@ -292,6 +328,12 @@ pub struct TeachingClass {
     pub volunteer: String,
     pub can_operate: bool,
     pub school_term: String,
+    #[serde(default)]
+    pub has_test: bool,
+    #[serde(default)]
+    pub is_test: bool,
+    #[serde(default)]
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -310,6 +352,10 @@ pub struct VolunteerItem {
     pub capacity: String,
     pub first_volunteer: String,
     pub campus: String,
+    #[serde(default)]
+    pub is_test: bool,
+    #[serde(default)]
+    pub has_test: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -551,7 +597,13 @@ impl School {
             batch_name,
             batch_code: batch.map(|item| scalar(item, "code")).unwrap_or_default(),
             batch_type: batch
-                .map(|item| first_text(item, &["typeCode", "batchType"]))
+                .map(|item| text(item, "batchType"))
+                .unwrap_or_default(),
+            type_code: batch
+                .map(|item| first_text(item, &["typeCode", "xklclx"]))
+                .unwrap_or_default(),
+            type_name: batch
+                .map(|item| text(item, "typeName"))
                 .unwrap_or_default(),
             campus,
             campus_name,
@@ -559,6 +611,9 @@ impl School {
                 .map(|item| text(item, "tacticName"))
                 .unwrap_or_default(),
             can_select: batch.and_then(|item| item["canSelect"].as_str()) == Some("1"),
+            display_sport: display_on(batch, "displayTYKC"),
+            display_minor: display_on(batch, "displayFX") || display_on(batch, "displayFXKC"),
+            display_micro: display_on(batch, "displayWZYKC"),
             term_label,
             begin_time: batch
                 .map(|item| first_text(item, &["beginTime", "startTime"]))
@@ -621,21 +676,17 @@ impl School {
         token: &str,
         kind: CourseKind,
         teaching_class_id: &str,
+        test_teaching_class_id: Option<&str>,
     ) -> Result<String, String> {
         let phase = crate::phase::SelectPhase::of(student);
-        let mut data = serde_json::json!({
-            "operationType": "1",
-            "studentCode": student.number,
-            "electiveBatchCode": student.batch_code,
-            "teachingClassId": teaching_class_id,
-            "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
-            "campus": student.campus,
-            "teachingClassType": kind.code(),
-        });
-        if phase == crate::phase::SelectPhase::Preselect {
-            data["chooseVolunteer"] = serde_json::json!("1");
-        }
-        let add = serde_json::json!({ "data": data });
+        let add = add_payload(
+            student,
+            kind,
+            teaching_class_id,
+            phase,
+            (phase == crate::phase::SelectPhase::Preselect).then_some("1"),
+            test_teaching_class_id,
+        );
         let value = self
             .send(
                 self.http
@@ -730,7 +781,7 @@ impl School {
             "studentCode": student.number,
             "campus": student.campus,
             "electiveBatchCode": student.batch_code,
-            "isMajor": if query.kind == CourseKind::Minor { "0" } else { "1" },
+            "isMajor": query.kind.query_major(),
             "teachingClassType": query.kind.code(),
         });
         if query.kind != CourseKind::School {
@@ -830,12 +881,7 @@ impl School {
         student: &Student,
         token: &str,
     ) -> Result<Vec<VolunteerItem>, String> {
-        let items = self.volunteer_list("courseResult.do", student, token)?;
-        if items.is_empty() {
-            self.volunteers(student, token)
-        } else {
-            Ok(items)
-        }
+        self.volunteer_list("courseResult.do", student, token)
     }
 
     fn volunteer_list(
@@ -924,20 +970,17 @@ impl School {
         kind: CourseKind,
         teaching_class_id: &str,
         volunteer: &str,
+        test_teaching_class_id: Option<&str>,
         ok: &str,
     ) -> Result<String, String> {
-        let add = serde_json::json!({
-            "data": {
-                "operationType": "1",
-                "studentCode": student.number,
-                "electiveBatchCode": student.batch_code,
-                "teachingClassId": teaching_class_id,
-                "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
-                "campus": student.campus,
-                "teachingClassType": kind.code(),
-                "chooseVolunteer": volunteer,
-            }
-        });
+        let add = add_payload(
+            student,
+            kind,
+            teaching_class_id,
+            SelectPhase::Preselect,
+            Some(volunteer),
+            test_teaching_class_id,
+        );
         let value = self
             .send(
                 self.http
@@ -948,6 +991,94 @@ impl School {
             .and_then(|response| response.json::<Value>())
             .map_err(|err| format!("提交志愿失败: {err}"))?;
         self.finish_operate(student, token, &value, ok)
+    }
+
+    pub fn add_course(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+        test_teaching_class_id: Option<&str>,
+        ok: &str,
+    ) -> Result<String, String> {
+        let add = add_payload(
+            student,
+            kind,
+            teaching_class_id,
+            SelectPhase::Direct,
+            None,
+            test_teaching_class_id,
+        );
+        let value = self
+            .send(
+                self.http
+                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                    .header("token", token)
+                    .form(&[("addParam", add.to_string())]),
+            )
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("提交选课失败: {err}"))?;
+        self.finish_operate(student, token, &value, ok)
+    }
+
+    pub fn test_classes(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+    ) -> Result<Vec<TeachingClass>, String> {
+        let value = self
+            .send(
+                self.http
+                    .post(format!("{BASE}/sys/xsxkapp/elective/testCourse.do"))
+                    .header("token", token)
+                    .form(&[
+                        ("jxbid", teaching_class_id.to_string()),
+                        ("electiveBatchCode", student.batch_code.clone()),
+                        ("studentCode", student.number.clone()),
+                        ("isMajor", kind.add_major(SelectPhase::of(student)).to_string()),
+                        ("teachingClassType", kind.code().to_string()),
+                        ("campus", student.campus.clone()),
+                        ("checkCapacity", "0".to_string()),
+                        ("checkConflict", "0".to_string()),
+                    ]),
+            )
+            .and_then(|response| response.json::<Value>())
+            .map_err(|err| format!("读取实验班失败: {err}"))?;
+        if value["code"].as_str() != Some("1") {
+            return Err(value["msg"]
+                .as_str()
+                .unwrap_or("读取实验班失败")
+                .to_string());
+        }
+        let rows = value["dataList"].as_array().cloned().unwrap_or_default();
+        let mut classes = Vec::new();
+        for row in rows {
+            if let Some(list) = row["tcList"].as_array() {
+                classes.extend(list.iter().map(parse_class));
+            }
+        }
+        Ok(classes)
+    }
+
+    pub fn pick_test_class(
+        &self,
+        student: &Student,
+        token: &str,
+        kind: CourseKind,
+        teaching_class_id: &str,
+    ) -> Result<Option<String>, String> {
+        let classes = self.test_classes(student, token, kind, teaching_class_id)?;
+        if classes.is_empty() {
+            return Ok(None);
+        }
+        classes
+            .into_iter()
+            .find(|class| !class.full && !class.conflict)
+            .map(|class| Some(class.id))
+            .ok_or_else(|| "没有可选实验班".to_string())
     }
 
     pub fn delete_volunteer(
@@ -1013,8 +1144,12 @@ impl School {
         Err("请求超时, 请稍后再试".to_string())
     }
 
-    pub fn cascade(&self, token: &str, minor: bool) -> Result<CascadeCatalog, String> {
-        let prefix = if minor { "fx" } else { "zx" };
+    pub fn cascade(&self, token: &str, kind: CourseKind) -> Result<CascadeCatalog, String> {
+        let prefix = match kind {
+            CourseKind::Minor => "fx",
+            CourseKind::Micro => "wzy",
+            _ => "zx",
+        };
         let grades = self.cascade_map(token, prefix, "nj")?;
         let colleges = self.cascade_map(token, prefix, "yx")?;
         let majors = self.cascade_majors(token, prefix)?;
@@ -1044,8 +1179,14 @@ impl School {
             }
             Value::Array(rows) => {
                 for row in rows {
-                    let code = first_text(&row, &["code", "ZXNJ", "ZXYX", "FXNJ", "FXYX"]);
-                    let name = first_text(&row, &["name", "ZXNJ", "ZXYXMC", "FXYXMC"]);
+                    let code = first_text(
+                        &row,
+                        &["code", "ZXNJ", "ZXYX", "FXNJ", "FXYX", "WZYNJ", "WZYYX"],
+                    );
+                    let name = first_text(
+                        &row,
+                        &["name", "ZXNJ", "ZXYXMC", "FXYXMC", "WZYYXMC"],
+                    );
                     if !code.is_empty() {
                         items.push(CascadeOption {
                             name: if name.is_empty() { code.clone() } else { name },
@@ -1067,10 +1208,10 @@ impl School {
         let mut items = Vec::new();
         if let Value::Object(map) = value {
             for (_, row) in map {
-                let grade = first_text(&row, &["ZXNJ", "FXNJ"]);
-                let college = first_text(&row, &["ZXYX", "FXYX"]);
-                let code = first_text(&row, &["ZXZY", "FXZY", "code"]);
-                let name = first_text(&row, &["ZXZYMC", "FXZYMC", "name"]);
+                let grade = first_text(&row, &["ZXNJ", "FXNJ", "WZYNJ"]);
+                let college = first_text(&row, &["ZXYX", "FXYX", "WZYYX"]);
+                let code = first_text(&row, &["ZXZY", "FXZY", "WZYZY", "code"]);
+                let name = first_text(&row, &["ZXZYMC", "FXZYMC", "WZYZYMC", "name"]);
                 if !code.is_empty() {
                     items.push(MajorOption {
                         grade,
@@ -1165,21 +1306,17 @@ impl School {
         token: &str,
         kind: CourseKind,
         teaching_class_id: &str,
+        test_teaching_class_id: Option<&str>,
     ) -> Result<String, String> {
         let phase = crate::phase::SelectPhase::of(student);
-        let mut data = serde_json::json!({
-            "operationType": "1",
-            "studentCode": student.number,
-            "electiveBatchCode": student.batch_code,
-            "teachingClassId": teaching_class_id,
-            "isMajor": if kind == CourseKind::Minor { "0" } else { "1" },
-            "campus": student.campus,
-            "teachingClassType": kind.code(),
-        });
-        if phase == crate::phase::SelectPhase::Preselect {
-            data["chooseVolunteer"] = serde_json::json!("1");
-        }
-        let add = serde_json::json!({ "data": data });
+        let add = add_payload(
+            student,
+            kind,
+            teaching_class_id,
+            phase,
+            (phase == crate::phase::SelectPhase::Preselect).then_some("1"),
+            test_teaching_class_id,
+        );
         let value = self
             .send(
                 self.http
@@ -1227,6 +1364,39 @@ impl School {
     }
 }
 
+fn add_payload(
+    student: &Student,
+    kind: CourseKind,
+    teaching_class_id: &str,
+    phase: SelectPhase,
+    volunteer: Option<&str>,
+    test_teaching_class_id: Option<&str>,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "operationType": "1",
+        "studentCode": student.number,
+        "electiveBatchCode": student.batch_code,
+        "teachingClassId": teaching_class_id,
+        "isMajor": kind.add_major(phase),
+        "campus": student.campus,
+        "teachingClassType": kind.code(),
+    });
+    if let Some(volunteer) = volunteer {
+        data["chooseVolunteer"] = serde_json::json!(volunteer);
+    }
+    if let Some(test_id) = test_teaching_class_id.filter(|item| !item.is_empty()) {
+        data["testTeachingClassID"] = serde_json::json!(test_id);
+    }
+    serde_json::json!({ "data": data })
+}
+
+fn display_on(batch: Option<&Value>, key: &str) -> bool {
+    match batch.map(|item| text(item, key)) {
+        Some(value) if value == "0" => false,
+        _ => true,
+    }
+}
+
 fn query_content(query: &CourseQuery) -> String {
     let mut parts = Vec::new();
     match query.kind {
@@ -1250,6 +1420,11 @@ fn query_content(query: &CourseQuery) -> String {
             push_query(&mut parts, "FXNJ", &query.grade);
             push_query(&mut parts, "FXYX", &query.college);
             push_query(&mut parts, "FXZY", &query.major);
+        }
+        CourseKind::Micro => {
+            push_query(&mut parts, "WZYNJ", &query.grade);
+            push_query(&mut parts, "WZYYX", &query.college);
+            push_query(&mut parts, "WZYZY", &query.major);
         }
         CourseKind::Retake => push_query(&mut parts, "CXCKLX", &query.retake_type),
         _ => {}
@@ -1393,7 +1568,6 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
     if let Some(classes) = row["tcList"].as_array() {
         return classes
             .iter()
-            .filter(|item| text(item, "isTest") != "1")
             .map(|item| VolunteerItem {
                 course_number: first_text(item, &["courseNumber", "KCH"]).if_empty(&course_number),
                 course_name: course_name.clone(),
@@ -1409,11 +1583,10 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
                 capacity: number_text(item, "classCapacity"),
                 first_volunteer: number_text(item, "numberOfFirstVolunteer"),
                 campus: campus.clone(),
+                is_test: text(item, "isTest") == "1",
+                has_test: text(item, "hasTest") == "1",
             })
             .collect();
-    }
-    if text(row, "isTest") == "1" {
-        return Vec::new();
     }
     vec![VolunteerItem {
         course_number,
@@ -1430,6 +1603,8 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
         capacity: number_text(row, "classCapacity"),
         first_volunteer: number_text(row, "numberOfFirstVolunteer"),
         campus,
+        is_test: text(row, "isTest") == "1",
+        has_test: text(row, "hasTest") == "1",
     }]
 }
 
@@ -1500,6 +1675,9 @@ fn parse_class(row: &Value) -> TeachingClass {
         volunteer: text(row, "chooseVolunteer"),
         can_operate: text(row, "canOperate") != "0",
         school_term: first_text(row, &["schoolTerm"]),
+        has_test: text(row, "hasTest") == "1",
+        is_test: text(row, "isTest") == "1",
+        full: text(row, "isFull") == "1",
     }
 }
 

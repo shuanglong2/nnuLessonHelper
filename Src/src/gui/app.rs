@@ -92,6 +92,7 @@ pub(crate) struct AppView {
     department: FilterSelect,
     unprogram_cascade: CascadeCatalog,
     minor_cascade: CascadeCatalog,
+    micro_cascade: CascadeCatalog,
     cascade_loading: bool,
     filters_dirty: bool,
     pending_reload: bool,
@@ -113,6 +114,7 @@ pub(crate) struct AppView {
     expanded: Option<usize>,
     pub(crate) selected: Vec<VolunteerItem>,
     unsuccessful: Vec<UnsuccessfulItem>,
+    test_choices: Vec<TeachingClass>,
     pub(crate) timetable: Vec<TimetableSlot>,
     unarranged: Vec<TimetableSlot>,
     timetable_week: u32,
@@ -178,7 +180,11 @@ enum AnalysePage {
 
 #[derive(Clone)]
 enum ConfirmAction {
-    Add { class_id: String, title: String },
+    Add {
+        class_id: String,
+        title: String,
+        test_id: String,
+    },
     Delete { class_id: String, title: String },
 }
 
@@ -280,6 +286,7 @@ impl AppView {
             department,
             unprogram_cascade: CascadeCatalog::default(),
             minor_cascade: CascadeCatalog::default(),
+            micro_cascade: CascadeCatalog::default(),
             cascade_loading: false,
             filters_dirty: true,
             pending_reload: false,
@@ -310,6 +317,7 @@ impl AppView {
             expanded: None,
             selected: Vec::new(),
             unsuccessful: Vec::new(),
+            test_choices: Vec::new(),
             timetable: Vec::new(),
             unarranged: Vec::new(),
             timetable_week: 0,
@@ -892,7 +900,18 @@ impl AppView {
             return;
         };
         let kind = self.kind;
+        if let ConfirmAction::Add { test_id, .. } = &action {
+            if self.phase() == SelectPhase::Direct
+                && !self.test_choices.is_empty()
+                && test_id.is_empty()
+            {
+                self.status = "请先选择实验班".into();
+                cx.notify();
+                return;
+            }
+        }
         self.confirm = None;
+        self.test_choices.clear();
         self.busy = true;
         self.status = "正在提交...".into();
         cx.notify();
@@ -900,13 +919,20 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     match action {
-                        ConfirmAction::Add { class_id, .. } => phase::choose(
+                        ConfirmAction::Add {
+                            class_id, test_id, ..
+                        } => phase::choose(
                             &school,
                             &session.student,
                             &session.token,
                             kind,
                             &class_id,
                             "1",
+                            if test_id.is_empty() {
+                                None
+                            } else {
+                                Some(test_id.as_str())
+                            },
                         ),
                         ConfirmAction::Delete { class_id, .. } => {
                             phase::drop_course(&school, &session.student, &session.token, &class_id)
@@ -1084,7 +1110,12 @@ impl AppView {
                                 .children(
                                     CourseKind::ALL
                                         .into_iter()
-                                        .filter(|kind| *kind != CourseKind::School)
+                                        .filter(|kind| {
+                                            *kind != CourseKind::School
+                                                && self.session.as_ref().is_none_or(|session| {
+                                                    kind.visible(&session.student)
+                                                })
+                                        })
                                         .map(|kind| {
                                             self.leaf_item(
                                                 kind.code(),
@@ -1308,8 +1339,10 @@ impl AppView {
                                 .flex()
                                 .gap_2()
                                 .child(Tag::primary().child(phase.label()))
-                                .child(if student.can_select {
-                                    Tag::success().child("可选")
+                                .child(if phase::batch_started(student) {
+                                    Tag::success().child("已开放")
+                                } else if student.can_select {
+                                    Tag::warning().child("未到开放时间")
                                 } else {
                                     Tag::warning().child("不可选")
                                 }),
@@ -1318,7 +1351,7 @@ impl AppView {
                         .child(format!(
                             "{}  {}",
                             phase.selected_label(),
-                            self.selected.len()
+                            phase::selected_count(&self.selected)
                         )),
                 ),
             );
@@ -1623,11 +1656,20 @@ impl AppView {
                                                     .child(format!("课序号 {}", item.course_index)),
                                             )
                                         })
-                                        .when(!item.volunteer.is_empty(), |this| {
-                                            this.child(
-                                                Tag::info()
-                                                    .child(format!("第 {} 志愿", item.volunteer)),
-                                            )
+                                        .when(
+                                            self.phase() == SelectPhase::Preselect
+                                                && !item.volunteer.is_empty(),
+                                            |this| {
+                                                this.child(
+                                                    Tag::info().child(format!(
+                                                        "第 {} 志愿",
+                                                        item.volunteer
+                                                    )),
+                                                )
+                                            },
+                                        )
+                                        .when(item.is_test, |this| {
+                                            this.child(Tag::secondary().child("实验班"))
                                         })
                                         .when(!item.category.is_empty(), |this| {
                                             this.child(
@@ -1652,16 +1694,19 @@ impl AppView {
                                     empty_dash(&item.department)
                                 )))
                                 .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.place)))
-                                .when(
-                                    !item.capacity.is_empty() || !item.first_volunteer.is_empty(),
-                                    |this| {
-                                        this.child(div().text_color(rgb(HINT)).child(format!(
-                                            "课容量 {}    第一志愿 {}",
-                                            empty_dash(&item.capacity),
-                                            empty_dash(&item.first_volunteer)
-                                        )))
-                                    },
-                                )
+                                .when(!item.capacity.is_empty(), |this| {
+                                    this.child(div().text_color(rgb(HINT)).child(
+                                        if self.phase() == SelectPhase::Direct {
+                                            format!("课容量 {}", empty_dash(&item.capacity))
+                                        } else {
+                                            format!(
+                                                "课容量 {}    第一志愿 {}",
+                                                empty_dash(&item.capacity),
+                                                empty_dash(&item.first_volunteer)
+                                            )
+                                        },
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .text_color(rgb(HINT))
@@ -1686,7 +1731,7 @@ impl AppView {
                                                 }
                                             })),
                                         )
-                                        .when(!class_id.is_empty(), |this| {
+                                        .when(!class_id.is_empty() && !item.is_test, |this| {
                                             this.child(
                                                 Button::new(SharedString::from(format!(
                                                     "drop-{}",
@@ -2074,15 +2119,17 @@ impl AppView {
     }
 
     fn ensure_cascade(&mut self, cx: &mut Context<Self>) {
-        let minor = match self.kind {
-            CourseKind::Minor => true,
-            CourseKind::UnProgram => false,
-            _ => return,
-        };
-        let ready = if minor {
-            !self.minor_cascade.grades.is_empty()
-        } else {
-            !self.unprogram_cascade.grades.is_empty()
+        if !matches!(
+            self.kind,
+            CourseKind::Minor | CourseKind::Micro | CourseKind::UnProgram
+        ) {
+            return;
+        }
+        let kind = self.kind;
+        let ready = match kind {
+            CourseKind::Minor => !self.minor_cascade.grades.is_empty(),
+            CourseKind::Micro => !self.micro_cascade.grades.is_empty(),
+            _ => !self.unprogram_cascade.grades.is_empty(),
         };
         if ready || self.cascade_loading {
             return;
@@ -2096,16 +2143,16 @@ impl AppView {
         self.cascade_loading = true;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { school.cascade(&session.token, minor) })
+                .background_spawn(async move { school.cascade(&session.token, kind) })
                 .await;
             this.update(cx, |this, cx| {
                 this.cascade_loading = false;
                 match result {
                     Ok(catalog) => {
-                        if minor {
-                            this.minor_cascade = catalog;
-                        } else {
-                            this.unprogram_cascade = catalog;
+                        match kind {
+                            CourseKind::Minor => this.minor_cascade = catalog,
+                            CourseKind::Micro => this.micro_cascade = catalog,
+                            _ => this.unprogram_cascade = catalog,
                         }
                         this.filters_dirty = true;
                     }
@@ -2126,10 +2173,10 @@ impl AppView {
             return;
         }
         self.filters_dirty = false;
-        let catalog = if self.kind == CourseKind::Minor {
-            self.minor_cascade.clone()
-        } else {
-            self.unprogram_cascade.clone()
+        let catalog = match self.kind {
+            CourseKind::Minor => self.minor_cascade.clone(),
+            CourseKind::Micro => self.micro_cascade.clone(),
+            _ => self.unprogram_cascade.clone(),
         };
         let grades = cascade_options(&catalog.grades);
         let colleges = cascade_options(&catalog.colleges);
@@ -2172,7 +2219,7 @@ impl AppView {
                     .child(filter_box(&self.nature, "性质: ", 148.))
                     .child(filter_box(&self.category, "类别: ", 196.));
             }
-            CourseKind::UnProgram | CourseKind::Minor => {
+            CourseKind::UnProgram | CourseKind::Minor | CourseKind::Micro => {
                 bar = bar
                     .child(filter_box(&self.conflict, "冲突: ", 148.))
                     .child(filter_box(&self.nature, "性质: ", 148.))
@@ -2412,23 +2459,29 @@ impl AppView {
                                 Tag::secondary()
                                     .child(format!("课容量 {}", empty_zero(&class.capacity))),
                             )
-                            .child(
-                                Tag::info().outline().child(format!(
+                            .when(phase == SelectPhase::Preselect, |this| {
+                                this.child(Tag::info().outline().child(format!(
                                     "第一志愿 {}",
                                     empty_zero(&class.first_volunteer)
-                                )),
-                            )
+                                )))
+                            })
                             .child(
                                 Tag::success()
                                     .outline()
                                     .child(format!("已选中 {}", empty_zero(&class.selected_count))),
                             )
+                            .when(class.has_test, |this| {
+                                this.child(Tag::warning().outline().child("含实验班"))
+                            })
                             .when(chosen, |this| this.child(Tag::primary().child("已选")))
-                            .when(!class.volunteer.is_empty(), |this| {
-                                this.child(
-                                    Tag::warning().child(format!("志愿 {}", class.volunteer)),
-                                )
-                            }),
+                            .when(
+                                phase == SelectPhase::Preselect && !class.volunteer.is_empty(),
+                                |this| {
+                                    this.child(
+                                        Tag::warning().child(format!("志愿 {}", class.volunteer)),
+                                    )
+                                },
+                            ),
                     )
                     .when(!class.credit.is_empty(), |this| {
                         this.child(
@@ -2463,17 +2516,23 @@ impl AppView {
                                 this.child(
                                     Button::new(SharedString::from(format!("add-{}", class.id)))
                                         .primary()
-                                        .label(phase.choose_label())
+                                        .label(if class.has_test && phase == SelectPhase::Direct {
+                                            "选择实验班"
+                                        } else {
+                                            phase.choose_label()
+                                        })
                                         .disabled(self.busy || !class.can_operate)
                                         .on_click(cx.listener({
                                             let class_id = class_id.clone();
                                             let title = title.clone();
+                                            let has_test = class.has_test;
                                             move |this, _, _, cx| {
-                                                this.confirm = Some(ConfirmAction::Add {
-                                                    class_id: class_id.clone(),
-                                                    title: title.clone(),
-                                                });
-                                                cx.notify();
+                                                this.begin_add(
+                                                    class_id.clone(),
+                                                    title.clone(),
+                                                    has_test,
+                                                    cx,
+                                                );
                                             }
                                         })),
                                 )
@@ -2500,32 +2559,125 @@ impl AppView {
             )
     }
 
+    fn begin_add(&mut self, class_id: String, title: String, has_test: bool, cx: &mut Context<Self>) {
+        if !has_test || self.phase() != SelectPhase::Direct {
+            self.test_choices.clear();
+            self.confirm = Some(ConfirmAction::Add {
+                class_id,
+                title,
+                test_id: String::new(),
+            });
+            cx.notify();
+            return;
+        }
+        let Some(school) = self.school.clone() else {
+            return;
+        };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let kind = self.kind;
+        self.busy = true;
+        self.status = "正在读取实验班...".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    school.test_classes(&session.student, &session.token, kind, &class_id)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(classes) => {
+                        let test_id = classes
+                            .iter()
+                            .find(|item| !item.full && !item.conflict)
+                            .map(|item| item.id.clone())
+                            .unwrap_or_default();
+                        this.test_choices = classes;
+                        this.confirm = Some(ConfirmAction::Add {
+                            class_id,
+                            title,
+                            test_id,
+                        });
+                    }
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn confirm_bar(&self, action: ConfirmAction, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.phase();
         let text = match &action {
             ConfirmAction::Add { title, .. } => format!("确认{} {title}?", phase.choose_label()),
             ConfirmAction::Delete { title, .. } => format!("确认{} {title}?", phase.drop_label()),
         };
+        let tests = if let ConfirmAction::Add { .. } = &action {
+            self.test_choices.clone()
+        } else {
+            Vec::new()
+        };
+        let mut tests_row = div().flex().flex_wrap().gap_2();
+        for class in &tests {
+            let selected = matches!(
+                &action,
+                ConfirmAction::Add { test_id, .. } if *test_id == class.id
+            );
+            let label = format!(
+                "{} {} {}",
+                class.course_index,
+                class.teacher,
+                if class.full { "已满" } else { "可选" }
+            );
+            let class_id = class.id.clone();
+            let mut button = Button::new(SharedString::from(format!("test-{class_id}")))
+                .small()
+                .label(label)
+                .disabled(class.full || class.conflict)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(ConfirmAction::Add { test_id, .. }) = this.confirm.as_mut() {
+                        *test_id = class_id.clone();
+                        cx.notify();
+                    }
+                }));
+            if selected {
+                button = button.primary();
+            }
+            tests_row = tests_row.child(button);
+        }
         div().absolute().bottom_4().left_4().right_4().child(
             GroupBox::new().fill().child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().flex_1().child(text))
+                    .flex_col()
+                    .gap_2()
+                    .when(!tests.is_empty(), |this| this.child(tests_row))
                     .child(
-                        Button::new("confirm-ok")
-                            .primary()
-                            .label("确认")
-                            .on_click(cx.listener(|this, _, _, cx| this.run_confirm(cx))),
-                    )
-                    .child(
-                        Button::new("confirm-cancel")
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().child(text))
+                            .child(
+                                Button::new("confirm-ok")
+                                    .primary()
+                                    .label("确认")
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_confirm(cx))),
+                            )
+                            .child(
+                                Button::new("confirm-cancel")
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm = None;
+                                        this.test_choices.clear();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             ),
         )

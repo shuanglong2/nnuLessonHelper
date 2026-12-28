@@ -26,6 +26,10 @@ pub struct CourseNode {
     #[serde(default)]
     pub full: bool,
     #[serde(default)]
+    pub has_test: bool,
+    #[serde(default)]
+    pub test_teaching_class_id: String,
+    #[serde(default)]
     pub slots: Vec<(u32, u32, u32)>,
 }
 
@@ -46,6 +50,8 @@ impl Default for CourseNode {
             begin_section: 0,
             end_section: 0,
             full: false,
+            has_test: false,
+            test_teaching_class_id: String::new(),
             slots: Vec::new(),
         }
     }

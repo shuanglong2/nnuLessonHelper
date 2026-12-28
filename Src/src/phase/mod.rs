@@ -1,4 +1,4 @@
-use crate::api::{CourseKind, School, Student, VolunteerItem};
+use crate::api::{self, CourseKind, School, Student, VolunteerItem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectPhase {
@@ -7,8 +7,8 @@ pub enum SelectPhase {
 }
 
 impl SelectPhase {
-    pub fn from_batch_type(batch_type: &str) -> Self {
-        if batch_type == "02" {
+    pub fn from_type_code(type_code: &str) -> Self {
+        if type_code == "02" {
             Self::Direct
         } else {
             Self::Preselect
@@ -16,7 +16,17 @@ impl SelectPhase {
     }
 
     pub fn of(student: &Student) -> Self {
-        Self::from_batch_type(&student.batch_type)
+        if !student.type_code.is_empty() {
+            return Self::from_type_code(&student.type_code);
+        }
+        if student.type_name.contains("正选")
+            || student.type_name.contains("补选")
+            || student.batch_name.contains("正选")
+            || student.batch_name.contains("补选")
+        {
+            return Self::Direct;
+        }
+        Self::Preselect
     }
 
     pub fn label(self) -> &'static str {
@@ -64,15 +74,28 @@ impl SelectPhase {
     pub fn choose_ok(self) -> &'static str {
         match self {
             Self::Preselect => "提交志愿成功",
-            Self::Direct => "选课成功",
+            Self::Direct => "添加选课成功",
         }
     }
 
     pub fn drop_ok(self) -> &'static str {
         match self {
             Self::Preselect => "退选成功",
-            Self::Direct => "退课成功",
+            Self::Direct => "删除选课成功",
         }
+    }
+}
+
+pub fn batch_started(student: &Student) -> bool {
+    if !student.can_select {
+        return false;
+    }
+    match (
+        api::parse_school_time(&student.current_time),
+        api::parse_school_time(&student.begin_time),
+    ) {
+        (Some(now), Some(begin)) => now >= begin,
+        _ => student.can_select,
     }
 }
 
@@ -83,6 +106,7 @@ pub fn choose(
     kind: CourseKind,
     teaching_class_id: &str,
     volunteer: &str,
+    test_teaching_class_id: Option<&str>,
 ) -> Result<String, String> {
     let phase = SelectPhase::of(student);
     match phase {
@@ -92,14 +116,15 @@ pub fn choose(
             kind,
             teaching_class_id,
             volunteer,
+            test_teaching_class_id,
             phase.choose_ok(),
         ),
-        SelectPhase::Direct => school.add_volunteer(
+        SelectPhase::Direct => school.add_course(
             student,
             token,
             kind,
             teaching_class_id,
-            "1",
+            test_teaching_class_id,
             phase.choose_ok(),
         ),
     }
@@ -124,4 +149,22 @@ pub fn selected(
         SelectPhase::Preselect => school.volunteers(student, token),
         SelectPhase::Direct => school.course_results(student, token),
     }
+}
+
+pub fn held_ids(
+    school: &School,
+    student: &Student,
+    token: &str,
+) -> Result<Vec<String>, String> {
+    selected(school, student, token).map(|items| {
+        items
+            .into_iter()
+            .filter(|item| !item.is_test)
+            .map(|item| item.teaching_class_id)
+            .collect()
+    })
+}
+
+pub fn selected_count(items: &[VolunteerItem]) -> usize {
+    items.iter().filter(|item| !item.is_test).count()
 }

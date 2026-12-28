@@ -79,7 +79,7 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
             log,
         };
     }
-    if !pace.rush() && !session.student.can_select {
+    if !pace.rush() && !phase::batch_started(&session.student) {
         return ExecReport {
             ok: false,
             message: "当前轮次不可选".to_string(),
@@ -156,7 +156,7 @@ pub fn check_ready(
             plan.error.clone()
         });
     }
-    if !session.student.can_select {
+    if !phase::batch_started(&session.student) {
         return Err("选课尚未开放".to_string());
     }
     let held = snapshot(school, session)?;
@@ -501,15 +501,34 @@ fn add_class(
     let kind = node
         .map(|node| node.kind)
         .unwrap_or(crate::api::CourseKind::Recommend);
+    let test_id = match node {
+        Some(node) if node.has_test && node.test_teaching_class_id.is_empty() => {
+            school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)?
+        }
+        Some(node) if node.has_test => Some(node.test_teaching_class_id.clone()),
+        _ => None,
+    };
     let started = Instant::now();
     loop {
         if pace.expired() {
             return Err("超过开放时间 10 秒, 停止抢课".to_string());
         }
         let result = if pace.rush() {
-            school.rush_add(&session.student, &session.token, kind, teaching_class_id)
+            school.rush_add(
+                &session.student,
+                &session.token,
+                kind,
+                teaching_class_id,
+                test_id.as_deref(),
+            )
         } else {
-            school.kernel_add(&session.student, &session.token, kind, teaching_class_id)
+            school.kernel_add(
+                &session.student,
+                &session.token,
+                kind,
+                teaching_class_id,
+                test_id.as_deref(),
+            )
         };
         match result {
             Ok(_) => return Ok(()),
@@ -569,12 +588,7 @@ fn kernel_drop(
 }
 
 fn snapshot(school: &School, session: &Session) -> Result<Vec<String>, String> {
-    phase::selected(school, &session.student, &session.token).map(|items| {
-        items
-            .into_iter()
-            .map(|item| item.teaching_class_id)
-            .collect()
-    })
+    phase::held_ids(school, &session.student, &session.token)
 }
 
 fn grab_ids(plan: &Plan) -> Vec<String> {
