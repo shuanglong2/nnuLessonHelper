@@ -972,7 +972,10 @@ fn normalize(topology: &mut Topology) {
     }
     for node in &mut topology.nodes {
         node.teaching_class_id = node.teaching_class_id.trim().to_string();
-        if node.group.trim().is_empty() {
+        if let Some(course) = super::model::course_number_from_class_id(&node.teaching_class_id) {
+            node.course_number = course.clone();
+            node.group = course;
+        } else if node.group.trim().is_empty() {
             node.group = if node.course_number.trim().is_empty() {
                 node.teaching_class_id.clone()
             } else {

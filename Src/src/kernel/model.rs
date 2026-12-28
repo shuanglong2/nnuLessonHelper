@@ -57,6 +57,22 @@ impl Default for CourseNode {
     }
 }
 
+pub fn course_number_from_class_id(raw: &str) -> Option<String> {
+    let id: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    if id.len() < 21 {
+        return None;
+    }
+    let core = &id[id.len() - 21..];
+    if !core.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(core[9..19].to_string())
+}
+
 impl CourseNode {
     pub fn meetings(&self) -> Vec<(u32, u32, u32)> {
         if !self.slots.is_empty() {

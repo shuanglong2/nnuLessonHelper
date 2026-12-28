@@ -2,20 +2,17 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{IndexPath, Sizable as _, TitleBar};
+use gpui_kit::component::{Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::app::{
-    AppView, FilterOption, FilterSelect, HINT, LINE, ORANGE, PURPLE, RED, TEXT, filter_box,
-};
+use super::app::{AppView, HINT, LINE, ORANGE, PURPLE, RED, TEXT};
 use super::when::TimePickView;
 use crate::api::{
     CourseKind, CourseQuery, School, Session, TeachingClass, TimetableSlot, VolunteerItem,
 };
-use crate::kernel::{self, CourseNode, Plan, Topology, WatchSpec};
+use crate::kernel::{self, CourseNode, Plan, Topology, WatchSpec, course_number_from_class_id};
 use crate::phase::SelectPhase;
 use crate::rush;
 use crate::store::JobKind;
@@ -67,12 +64,9 @@ pub struct SolveView {
     when: Entity<TimePickView>,
     node_id: Entity<InputState>,
     node_label: Entity<InputState>,
-    node_group: Entity<InputState>,
     node_rank: Entity<InputState>,
     allow_empty: Entity<InputState>,
     search: Entity<InputState>,
-    search_kind: FilterSelect,
-    kind_code: CourseKind,
     topology: Topology,
     plan: Option<Plan>,
     selected_id: Option<String>,
@@ -98,25 +92,6 @@ impl SolveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_kind = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(kind_options()),
-                Some(IndexPath::new(0)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-        cx.subscribe(
-            &search_kind,
-            |this, _, event: &SelectEvent<SearchableVec<FilterOption>>, cx| {
-                if let SelectEvent::Confirm(Some(code)) = event {
-                    this.kind_code = kind_from_code(code.as_str());
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
         let begin_time = session
             .as_ref()
             .map(|session| session.student.begin_time.clone())
@@ -132,12 +107,9 @@ impl SolveView {
             when: cx.new(|cx| TimePickView::new(&begin_time, window, cx)),
             node_id: input(window, cx, "教学班编号"),
             node_label: input(window, cx, "课程名或备注"),
-            node_group: input(window, cx, "课种, 同课互斥"),
             node_rank: input(window, cx, "志愿序, 越小越高"),
-            allow_empty: input(window, cx, "允许空窗的课种"),
+            allow_empty: input(window, cx, "允许空窗的课程编号"),
             search: input(window, cx, "课程名, 课号或老师"),
-            search_kind,
-            kind_code: CourseKind::Recommend,
             topology: Topology {
                 name: "求解任务".to_string(),
                 ..Topology::default()
@@ -582,14 +554,13 @@ impl SolveView {
                         .gap_2()
                         .child(Input::new(&self.node_id))
                         .child(Input::new(&self.node_label))
-                        .child(Input::new(&self.node_group))
                         .child(Input::new(&self.node_rank))
                         .child(Button::new("solve-apply").label("写入选中节点").on_click(
                             cx.listener(|this, _, window, cx| this.apply_fields(window, cx)),
                         ))
                         .when_some(selected, |this, node| {
                             this.child(div().text_color(rgb(HINT)).child(format!(
-                                "{}  组 {}  序 {}",
+                                "{}  课号 {}  序 {}",
                                 node.teaching_class_id, node.group, node.rank
                             )))
                         })
@@ -614,7 +585,6 @@ impl SolveView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(filter_box(&self.search_kind, "类别: ", 200.))
                         .child(Input::new(&self.search))
                         .child(
                             Button::new("solve-search")
@@ -728,10 +698,15 @@ impl SolveView {
     fn add_blank_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.node_id.read(cx).value().to_string();
         let id = sanitize_id(&raw);
-        let id = if id.is_empty() {
-            format!("TC{:03}", self.topology.nodes.len() + 1)
-        } else {
-            id
+        if id.is_empty() {
+            self.status = "请填写教学班编号".into();
+            cx.notify();
+            return;
+        }
+        let Some(course_number) = course_number_from_class_id(&id) else {
+            self.status = "无法从教学班编号解析课程编号".into();
+            cx.notify();
+            return;
         };
         if self
             .topology
@@ -744,19 +719,19 @@ impl SolveView {
             return;
         }
         let (x, y) = next_pos(self.topology.nodes.len());
-        let group = nonempty(self.node_group.read(cx).value().as_ref(), "A");
         self.topology.nodes.push(CourseNode {
             teaching_class_id: id.clone(),
-            label: nonempty(self.node_label.read(cx).value().as_ref(), "新课程"),
-            group,
-            kind: self.kind_code,
+            label: nonempty(self.node_label.read(cx).value().as_ref(), &course_number),
+            group: course_number.clone(),
             rank: self.node_rank.read(cx).value().trim().parse().unwrap_or(0),
             selected: false,
             target: true,
             x,
             y,
+            course_number,
             ..CourseNode::default()
         });
+        self.refresh_auto_conflicts();
         self.select_node(&id, window, cx);
         self.status = format!("已添加 {id}").into();
         cx.notify();
@@ -779,23 +754,24 @@ impl SolveView {
             return;
         }
         let (x, y) = next_pos(self.topology.nodes.len());
-        let group = if class.course_number.is_empty() {
-            id.clone()
-        } else {
-            class.course_number.clone()
-        };
+        let course_number = course_number_from_class_id(&id).unwrap_or_else(|| {
+            if class.course_number.is_empty() {
+                id.clone()
+            } else {
+                class.course_number.clone()
+            }
+        });
         let full = class_is_full(&class);
         let mut node = CourseNode {
             teaching_class_id: id.clone(),
-            label: format!("[{}] {}", class.course_number, class.course_name),
-            group,
-            kind: self.kind_code,
+            label: format!("[{}] {}", course_number, class.course_name),
+            group: course_number.clone(),
             rank: 1,
             selected: class.chosen,
             target: true,
             x,
             y,
-            course_number: class.course_number.clone(),
+            course_number,
             full,
             has_test: class.has_test,
             ..CourseNode::default()
@@ -822,20 +798,23 @@ impl SolveView {
                 continue;
             }
             let (x, y) = next_pos(self.topology.nodes.len());
-            let mut node = CourseNode {
-                teaching_class_id: id,
-                label: format!("[{}] {}", item.course_number, item.course_name),
-                group: if item.course_number.is_empty() {
-                    item.teaching_class_id.clone()
+            let course_number = course_number_from_class_id(&id).unwrap_or_else(|| {
+                if item.course_number.is_empty() {
+                    id.clone()
                 } else {
                     item.course_number.clone()
-                },
+                }
+            });
+            let mut node = CourseNode {
+                teaching_class_id: id,
+                label: format!("[{}] {}", course_number, item.course_name),
+                group: course_number.clone(),
                 rank: 900,
                 selected: true,
                 target: false,
                 x,
                 y,
-                course_number: item.course_number.clone(),
+                course_number,
                 ..CourseNode::default()
             };
             fill_schedule(&mut node, &self.timetable, &item.place);
@@ -854,9 +833,8 @@ impl SolveView {
         self.plan = None;
         let sample = [
             (
-                "E1",
-                "选修",
-                "E01",
+                "2026202721100000010101",
+                "1000000101",
                 "选修·旧班",
                 true,
                 false,
@@ -868,9 +846,8 @@ impl SolveView {
                 2,
             ),
             (
-                "M2",
-                "必修",
-                "M01",
+                "2026202721100000020101",
+                "1000000201",
                 "必修·志愿1",
                 false,
                 true,
@@ -882,9 +859,8 @@ impl SolveView {
                 2,
             ),
             (
-                "M3",
-                "必修",
-                "M01",
+                "2026202721100000020102",
+                "1000000201",
                 "必修·志愿2",
                 false,
                 true,
@@ -896,9 +872,8 @@ impl SolveView {
                 4,
             ),
             (
-                "M4",
-                "必修",
-                "M01",
+                "2026202721100000020104",
+                "1000000201",
                 "必修·志愿4",
                 false,
                 true,
@@ -910,9 +885,8 @@ impl SolveView {
                 6,
             ),
             (
-                "B1",
-                "B",
-                "B01",
+                "2026202721100000030101",
+                "1000000301",
                 "课程B·旧",
                 true,
                 false,
@@ -924,9 +898,8 @@ impl SolveView {
                 2,
             ),
             (
-                "B2",
-                "B",
-                "B01",
+                "2026202721100000030102",
+                "1000000301",
                 "课程B·新",
                 false,
                 true,
@@ -938,11 +911,11 @@ impl SolveView {
                 4,
             ),
         ];
-        for (id, group, course, label, selected, target, rank, x, y, day, begin, end) in sample {
+        for (id, course, label, selected, target, rank, x, y, day, begin, end) in sample {
             self.topology.nodes.push(CourseNode {
                 teaching_class_id: id.to_string(),
                 label: label.to_string(),
-                group: group.to_string(),
+                group: course.to_string(),
                 course_number: course.to_string(),
                 rank,
                 selected,
@@ -957,16 +930,31 @@ impl SolveView {
             });
         }
         self.topology.replace_edges = vec![
-            ("E1".into(), "M2".into()),
-            ("E1".into(), "M3".into()),
-            ("E1".into(), "M4".into()),
-            ("B1".into(), "B2".into()),
+            (
+                "2026202721100000010101".into(),
+                "2026202721100000020101".into(),
+            ),
+            (
+                "2026202721100000010101".into(),
+                "2026202721100000020102".into(),
+            ),
+            (
+                "2026202721100000010101".into(),
+                "2026202721100000020104".into(),
+            ),
+            (
+                "2026202721100000030101".into(),
+                "2026202721100000030102".into(),
+            ),
         ];
-        self.topology.conflicts = vec![("M2".into(), "B1".into())];
+        self.topology.conflicts = vec![(
+            "2026202721100000020101".into(),
+            "2026202721100000030101".into(),
+        )];
         self.name.update(cx, |state, cx| {
             state.set_value("示例: 跨类型多志愿 + 冲突联动", window, cx);
         });
-        self.select_node("E1", window, cx);
+        self.select_node("2026202721100000010101", window, cx);
         self.generate(cx);
     }
 
@@ -1005,9 +993,6 @@ impl SolveView {
             self.node_label.update(cx, |state, cx| {
                 state.set_value(node.label.clone(), window, cx);
             });
-            self.node_group.update(cx, |state, cx| {
-                state.set_value(node.group.clone(), window, cx);
-            });
             self.node_rank.update(cx, |state, cx| {
                 state.set_value(node.rank.to_string(), window, cx);
             });
@@ -1027,6 +1012,11 @@ impl SolveView {
             cx.notify();
             return;
         }
+        let Some(course_number) = course_number_from_class_id(&new_id) else {
+            self.status = "无法从教学班编号解析课程编号".into();
+            cx.notify();
+            return;
+        };
         if new_id != old_id
             && self
                 .topology
@@ -1038,8 +1028,7 @@ impl SolveView {
             cx.notify();
             return;
         }
-        let label = nonempty(self.node_label.read(cx).value().as_ref(), &new_id);
-        let group = nonempty(self.node_group.read(cx).value().as_ref(), &new_id);
+        let label = nonempty(self.node_label.read(cx).value().as_ref(), &course_number);
         let rank = self
             .node_rank
             .read(cx)
@@ -1051,7 +1040,8 @@ impl SolveView {
         if let Some(node) = self.node_mut(&old_id) {
             node.teaching_class_id = new_id.clone();
             node.label = label;
-            node.group = group;
+            node.group = course_number.clone();
+            node.course_number = course_number;
             node.rank = rank;
         }
         if new_id != old_id {
@@ -1072,6 +1062,7 @@ impl SolveView {
                 }
             }
         }
+        self.refresh_auto_conflicts();
         self.select_node(&new_id, window, cx);
         self.status = format!("已更新 {new_id}").into();
         cx.notify();
@@ -1332,7 +1323,7 @@ impl SolveView {
             return;
         };
         let query = CourseQuery {
-            kind: self.kind_code,
+            kind: CourseKind::School,
             keyword: self.search.read(cx).value().to_string(),
             conflict: "2".to_string(),
             capacity: "2".to_string(),
@@ -1378,6 +1369,7 @@ impl SolveView {
     }
 
     fn refresh_auto_conflicts(&mut self) {
+        bind_topology_courses(&mut self.topology);
         let nodes = self.topology.nodes.clone();
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
@@ -1663,6 +1655,9 @@ fn fill_schedule(node: &mut CourseNode, timetable: &[TimetableSlot], place: &str
             if node.course_number.is_empty() {
                 node.course_number = slot.course_number.clone();
             }
+            if node.group.is_empty() && !node.course_number.is_empty() {
+                node.group = node.course_number.clone();
+            }
         }
     }
     if slots.is_empty() {
@@ -1699,6 +1694,15 @@ fn time_overlap(left: &CourseNode, right: &CourseNode) -> bool {
     false
 }
 
+fn bind_topology_courses(topology: &mut Topology) {
+    for node in &mut topology.nodes {
+        if let Some(course) = course_number_from_class_id(&node.teaching_class_id) {
+            node.course_number = course.clone();
+            node.group = course;
+        }
+    }
+}
+
 fn validate_graph(topology: &Topology) -> Result<(), String> {
     if topology.nodes.is_empty() {
         return Err("请先加入教学班".to_string());
@@ -1715,8 +1719,11 @@ fn validate_graph(topology: &Topology) -> Result<(), String> {
             return Err(format!("重复 TeachingClassId: {}", node.teaching_class_id));
         }
         ids.push(node.teaching_class_id.clone());
+        if course_number_from_class_id(&node.teaching_class_id).is_none() {
+            return Err(format!("{} 无法解析课程编号", node.teaching_class_id));
+        }
         if node.group.trim().is_empty() {
-            return Err(format!("{} 缺少课种", node.teaching_class_id));
+            return Err(format!("{} 缺少课程编号", node.teaching_class_id));
         }
     }
     let mut groups: Vec<String> = topology
@@ -1733,7 +1740,7 @@ fn validate_graph(topology: &Topology) -> Result<(), String> {
             .filter(|node| node.group.trim() == group)
             .count();
         if count > MAX_PER_TAG {
-            return Err(format!("课种「{group}」最多 {MAX_PER_TAG} 个教学班"));
+            return Err(format!("课程「{group}」最多 {MAX_PER_TAG} 个教学班"));
         }
     }
     if topology.nodes.len() >= 2 && related_components(topology) > 1 {
@@ -1804,19 +1811,3 @@ fn input(
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
 
-fn kind_options() -> Vec<FilterOption> {
-    CourseKind::ALL
-        .into_iter()
-        .map(|kind| FilterOption {
-            code: kind.code().to_string(),
-            label: kind.short_label().to_string(),
-        })
-        .collect()
-}
-
-fn kind_from_code(code: &str) -> CourseKind {
-    CourseKind::ALL
-        .into_iter()
-        .find(|kind| kind.code() == code)
-        .unwrap_or(CourseKind::Recommend)
-}

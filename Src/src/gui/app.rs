@@ -2439,7 +2439,7 @@ impl AppView {
                             .gap_2()
                             .child(
                                 Button::new(SharedString::from(format!("copy-{}", class.id)))
-                                    .ghost()
+                                    .warning()
                                     .small()
                                     .label("复制编号")
                                     .on_click(cx.listener({
