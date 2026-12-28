@@ -518,13 +518,13 @@ impl AppView {
         };
         let phase = SelectPhase::of(&session.student);
         self.status = format!("已登录 {}  {}", session.student.batch_name, phase.label()).into();
+        store::put_student(&session.student);
         self.session = Some(session);
         self.selected = snapshot.selected;
         self.online_users = snapshot.online;
         if latency > 0 {
             self.latency_ms = Some(latency);
         }
-        store::put_student(&session.student);
         store::put_selected(&self.selected);
         self.enter_shell();
     }
