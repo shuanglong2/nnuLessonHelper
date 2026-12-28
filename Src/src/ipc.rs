@@ -178,13 +178,16 @@ pub fn connect(name: &str) -> Result<Stream, String> {
 }
 
 pub fn connect_retry(name: &str, tries: u32) -> Result<Stream, String> {
+    let tries = tries.max(1);
     let mut last = "连接管道失败".to_string();
-    for _ in 0..tries {
+    for attempt in 0..tries {
         match connect(name) {
             Ok(stream) => return Ok(stream),
             Err(err) => {
                 last = err;
-                std::thread::sleep(Duration::from_millis(150));
+                if attempt + 1 < tries {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
             }
         }
     }
@@ -225,6 +228,10 @@ pub fn ping_daemon() -> Result<(), String> {
     call_daemon_retry(&DaemonRequest::Ping, 1).map(|_| ())
 }
 
+pub fn shutdown_daemon() -> Result<(), String> {
+    call_daemon_retry(&DaemonRequest::Shutdown, 1).map(|_| ())
+}
+
 fn call_daemon_retry(request: &DaemonRequest, tries: u32) -> Result<DaemonResponse, String> {
     let mut stream = connect_retry(&daemon_pipe(), tries)?;
     write_json(&mut stream, request)?;
@@ -239,7 +246,7 @@ fn call_daemon_retry(request: &DaemonRequest, tries: u32) -> Result<DaemonRespon
 }
 
 pub fn ocr_ping() -> Result<(), String> {
-    let mut stream = connect_retry(&ocr_pipe(), 40)?;
+    let mut stream = connect_retry(&ocr_pipe(), 1)?;
     write_json(
         &mut stream,
         &OcrRequest {

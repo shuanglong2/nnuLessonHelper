@@ -2576,11 +2576,21 @@ pub fn run() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
         theme::apply_dracula(cx);
+        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.on_app_quit(|_cx| {
+            rush::stop_for_exit();
+            async {}
+        })
+        .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(280.)), cx)),
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
+            window.on_window_should_close(cx, |_, _| {
+                rush::stop_for_exit();
+                true
+            });
             cx.new(|cx| {
                 let mut view = AppView::new(window, cx);
                 view.start_boot(cx);

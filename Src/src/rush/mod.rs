@@ -11,6 +11,7 @@ use crate::paths;
 use crate::store::{self, Job, JobKind, JobStatus};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 const KEEPALIVE_MS: i64 = 30_000;
 const PREPARE_AHEAD_MS: i64 = 60_000;
@@ -343,6 +344,9 @@ pub fn daemon_running() -> bool {
 }
 
 pub fn start_daemon() -> Result<(), String> {
+    if EXITING.load(Ordering::SeqCst) {
+        return Err("Helper 正在退出".to_string());
+    }
     if daemon_running() {
         return Ok(());
     }
@@ -355,17 +359,34 @@ pub fn start_daemon() -> Result<(), String> {
         return Err(format!("找不到 {}", exe.display()));
     }
     paths::spawn(&exe, &[])?;
-    for _ in 0..250 {
+    for _ in 0..400 {
+        if EXITING.load(Ordering::SeqCst) {
+            stop_daemon();
+            return Err("Helper 正在退出".to_string());
+        }
         if daemon_running() {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(50));
     }
     Err("Daemon 管道没有就绪".to_string())
 }
 
 pub fn stop_daemon() {
     crate::link::shutdown();
+    let daemon = paths::daemon_exe();
+    let ocr = paths::ocr_exe();
+    if !paths::wait_exe_gone(&daemon, Duration::from_millis(800)) {
+        paths::kill_exe(&daemon);
+        let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(800));
+    }
+    paths::kill_exe(&ocr);
+    let _ = paths::wait_exe_gone(&ocr, Duration::from_millis(800));
+}
+
+pub fn stop_for_exit() {
+    EXITING.store(true, Ordering::SeqCst);
+    stop_daemon();
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {

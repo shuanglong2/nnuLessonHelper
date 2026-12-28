@@ -19,7 +19,7 @@ pub fn warmup(mut report: impl FnMut(f32, &str)) -> Result<(), String> {
             report(100.0, "本地识别引擎已就绪");
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(50));
     }
     Err("本地 OCR 管道没有就绪".to_string())
 }

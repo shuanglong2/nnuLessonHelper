@@ -10,14 +10,18 @@ use nnu_lesson_helper::rush;
 fn main() {
     if let Err(err) = start_ocr() {
         eprintln!("{err}");
+        stop_ocr();
         std::process::exit(1);
     }
     if let Err(err) = ocr::warmup(|_, _| {}) {
         eprintln!("{err}");
+        stop_ocr();
         std::process::exit(1);
     }
     thread::spawn(|| rush::run_loop(false));
-    if let Err(err) = serve() {
+    let result = serve();
+    stop_ocr();
+    if let Err(err) = result {
         eprintln!("{err}");
         std::process::exit(1);
     }
@@ -33,6 +37,12 @@ fn start_ocr() -> Result<(), String> {
     }
     paths::spawn(&exe, &["--pipe", &ipc::ocr_pipe()])?;
     Ok(())
+}
+
+fn stop_ocr() {
+    let exe = paths::ocr_exe();
+    paths::kill_exe(&exe);
+    let _ = paths::wait_exe_gone(&exe, std::time::Duration::from_millis(800));
 }
 
 fn serve() -> Result<(), String> {

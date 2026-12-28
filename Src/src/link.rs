@@ -167,5 +167,5 @@ pub fn delete_job(id: &str) -> bool {
 }
 
 pub fn shutdown() {
-    let _ = ipc::call_daemon(&DaemonRequest::Shutdown);
+    let _ = ipc::shutdown_daemon();
 }
