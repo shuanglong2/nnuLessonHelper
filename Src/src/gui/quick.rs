@@ -30,6 +30,7 @@ pub struct QuickView {
     watch_conflict: bool,
     status: SharedString,
     busy: bool,
+    close_after: bool,
 }
 
 impl QuickView {
@@ -60,6 +61,7 @@ impl QuickView {
             watch_conflict: true,
             status: "可粘贴课程页复制的信息, 也可手动改各框. 确认后入队".into(),
             busy: false,
+            close_after: false,
         }
     }
 
@@ -232,30 +234,50 @@ impl QuickView {
         plan: crate::kernel::Plan,
         watch: Option<WatchSpec>,
         open_at: Option<i64>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match link::enqueue(self.kind, plan, watch, open_at) {
-            Ok(_) => {
-                if let Some(host) = self.host.upgrade() {
-                    host.update(cx, |this, cx| {
-                        this.refresh_mission();
-                        this.status = "快速任务已入队, 请在列队中启动".into();
-                        cx.notify();
-                    });
-                }
-                window.remove_window();
-            }
-            Err(err) => {
-                self.status = err.into();
-                cx.notify();
-            }
+        if self.busy {
+            return;
         }
+        self.busy = true;
+        self.status = "正在入队".into();
+        cx.notify();
+        let kind = self.kind;
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { link::enqueue(kind, plan, watch, open_at) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(host) = host.upgrade() {
+                            host.update(cx, |host, cx| {
+                                host.refresh_queue_async(cx);
+                                host.status = "快速任务已入队, 请在列队中启动".into();
+                                cx.notify();
+                            });
+                        }
+                        this.status = "快速任务已入队".into();
+                        this.close_after = true;
+                    }
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
 impl Render for QuickView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_after {
+            window.remove_window();
+        }
         div()
             .flex()
             .flex_col()

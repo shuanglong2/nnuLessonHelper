@@ -5,6 +5,7 @@ pub mod gui;
 pub mod ipc;
 pub mod kernel;
 pub mod link;
+pub mod log;
 pub mod paths;
 pub mod phase;
 pub mod rush;

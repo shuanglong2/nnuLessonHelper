@@ -85,6 +85,8 @@ pub struct SolveView {
     watch_capacity: bool,
     watch_conflict: bool,
     status: SharedString,
+    enqueueing: bool,
+    close_after: bool,
 }
 
 impl SolveView {
@@ -124,6 +126,8 @@ impl SolveView {
             watch_capacity: true,
             watch_conflict: true,
             status: "拖动卡片排位置. 从左口拖冲突线, 从右口拖替换箭头".into(),
+            enqueueing: false,
+            close_after: false,
         }
     }
 
@@ -1315,7 +1319,7 @@ impl SolveView {
         self.finish_enqueue(plan, window, cx);
     }
 
-    fn finish_enqueue(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_enqueue(&mut self, plan: Plan, _window: &mut Window, cx: &mut Context<Self>) {
         let open_at = if self.kind == JobKind::Watch {
             None
         } else {
@@ -1333,22 +1337,39 @@ impl SolveView {
             require_conflict: self.watch_conflict,
             interval_ms: 5000,
         });
-        match link::enqueue(self.kind, plan, watch, open_at) {
-            Ok(_) => {
-                if let Some(host) = self.host.upgrade() {
-                    host.update(cx, |this, cx| {
-                        this.refresh_mission();
-                        this.status = "求解任务已入队, 请在列队中启动".into();
-                        cx.notify();
-                    });
-                }
-                window.remove_window();
-            }
-            Err(err) => {
-                self.status = err.into();
-                cx.notify();
-            }
+        if self.enqueueing {
+            return;
         }
+        self.enqueueing = true;
+        self.status = "正在入队".into();
+        cx.notify();
+        let kind = self.kind;
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { link::enqueue(kind, plan, watch, open_at) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.enqueueing = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(host) = host.upgrade() {
+                            host.update(cx, |host, cx| {
+                                host.refresh_queue_async(cx);
+                                host.status = "求解任务已入队, 请在列队中启动".into();
+                                cx.notify();
+                            });
+                        }
+                        this.status = "求解任务已入队".into();
+                        this.close_after = true;
+                    }
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn search_courses(&mut self, cx: &mut Context<Self>) {
@@ -1442,7 +1463,10 @@ impl SolveView {
 }
 
 impl Render for SolveView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.close_after {
+            window.remove_window();
+        }
         div()
             .flex()
             .flex_col()

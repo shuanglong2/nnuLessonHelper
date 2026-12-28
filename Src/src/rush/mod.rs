@@ -282,7 +282,7 @@ pub fn run_loop(once: bool) {
                     if !clock.ready
                         && let Err(err) = clock.sync(school, session)
                     {
-                        eprintln!("同步选课系统时间失败: {err}");
+                        crate::log::write(&format!("同步选课系统时间失败: {err}"));
                         if api::session_expired(&err) || err.contains("读取学籍失败") {
                             lost = true;
                         }
@@ -298,7 +298,7 @@ pub fn run_loop(once: bool) {
                         if preparing {
                             if aligned_open != rush_open {
                                 if let Err(err) = clock.sync(school, session) {
-                                    eprintln!("准备阶段同步时间失败: {err}");
+                                    crate::log::write(&format!("准备阶段同步时间失败: {err}"));
                                     if api::session_expired(&err) || err.contains("读取学籍失败")
                                     {
                                         lost = true;
@@ -331,7 +331,7 @@ pub fn run_loop(once: bool) {
                                 && clock.now_ms().saturating_sub(last_watch_refresh) >= 5_000
                             {
                                 if let Err(err) = school.refresh_student(session) {
-                                    eprintln!("监视刷新学籍失败: {err}");
+                                    crate::log::write(&format!("监视刷新学籍失败: {err}"));
                                     if api::session_expired(&err) || err.contains("读取学籍失败")
                                     {
                                         lost = true;
@@ -348,7 +348,7 @@ pub fn run_loop(once: bool) {
                                 && clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS
                             {
                                 if let Err(err) = clock.sync(school, session) {
-                                    eprintln!("同步选课系统时间失败: {err}");
+                                    crate::log::write(&format!("同步选课系统时间失败: {err}"));
                                     if api::session_expired(&err) || err.contains("读取学籍失败")
                                     {
                                         lost = true;
@@ -364,11 +364,11 @@ pub fn run_loop(once: bool) {
                                             backend::persist_live_cookies();
                                         }
                                         Err(err) if api::session_expired(&err) => {
-                                            eprintln!("保活发现登录失效, 正在重新登录");
+                                            crate::log::write("保活发现登录失效, 正在重新登录");
                                             lost = true;
                                         }
                                         Err(err) => {
-                                            eprintln!("保活失败: {err}");
+                                            crate::log::write(&format!("保活失败: {err}"));
                                             last_keepalive = clock.now_ms();
                                         }
                                     }
@@ -394,11 +394,12 @@ pub fn run_loop(once: bool) {
                 if lost {
                     match backend::relogin() {
                         Ok(pair) => {
+                            crate::log::write("重新登录成功");
                             live = Some(pair);
                             clock.ready = false;
                         }
                         Err(err) => {
-                            eprintln!("重新登录失败: {err}");
+                            crate::log::write(&format!("重新登录失败: {err}"));
                             live = None;
                             clock.ready = false;
                         }
@@ -407,7 +408,7 @@ pub fn run_loop(once: bool) {
                 }
             }
             Err(err) => {
-                eprintln!("Daemon 等待登录: {err}");
+                crate::log::write(&format!("Daemon 等待登录: {err}"));
             }
         }
         if once {
@@ -480,8 +481,10 @@ pub fn stop_daemon() {
 }
 
 pub fn stop_for_exit() {
-    EXITING.store(true, Ordering::SeqCst);
-    stop_daemon();
+    if EXITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = crate::link::shutdown();
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {
@@ -694,6 +697,7 @@ fn spawn_rush_job(
     let flag = job_flag(&job.id);
     flag.store(false, Ordering::SeqCst);
     thread::spawn(move || {
+        crate::log::write(&format!("开始抢课 {} {}", job.id, job.name));
         kernel::start_poller();
         let before = kernel::cached_ids().unwrap_or_default();
         let now_ms = local_ms() + offset_ms;
@@ -712,6 +716,12 @@ fn spawn_rush_job(
         let after = kernel::snapshot_ids(&school, &session);
         let mut job = store::get_job(&job.id).unwrap_or(job);
         apply_report(&mut job, &report, before, after, offset_ms, open_at_ms);
+        crate::log::write(&format!(
+            "抢课结束 {} {} {}",
+            job.id,
+            job.status.label(),
+            job.message
+        ));
         store::put_job(&job);
         clear_running(&job.id);
     });
@@ -867,6 +877,7 @@ fn spawn_watch_job(job: Job, school: School, session: Session) {
     let flag = job_flag(&job.id);
     flag.store(false, Ordering::SeqCst);
     thread::spawn(move || {
+        crate::log::write(&format!("开始监视执行 {} {}", job.id, job.name));
         kernel::start_poller();
         let (school, session) = backend::live_pair().unwrap_or((school, session));
         let before = kernel::snapshot_ids(&school, &session);
@@ -885,6 +896,12 @@ fn spawn_watch_job(job: Job, school: School, session: Session) {
                 }
             }
         }
+        crate::log::write(&format!(
+            "监视执行结束 {} {} {}",
+            job.id,
+            job.status.label(),
+            job.message
+        ));
         store::put_job(&job);
         clear_running(&job.id);
     });

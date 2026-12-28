@@ -16,7 +16,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 - `Daemon.exe`: 登录、查询、选课、退课、抢课和监视
 - `OCR.exe`: 独立验证码识别, 由 Daemon 拉起
 
-运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, Daemon 再通知 OCR 自行退出.
+运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, Daemon 再通知 OCR 自行退出. Daemon 每次启动会清空并重写同目录 `daemon.log`.
 
 三者用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开.
 
@@ -47,6 +47,7 @@ Src/src/
   ipc/       Helper、Daemon、OCR 的管道协议
   backend/   Daemon 处理 Helper 请求
   link/      Helper 调用 Daemon
+  log.rs     Daemon 运行日志
   rush/      抢课列队和 Daemon 调度
   watch/     监视空闲后交给 Kernel
   gui/       左树右页界面, 抢课和监视进入列队, 快速和求解用独立窗口

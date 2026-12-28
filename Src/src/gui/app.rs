@@ -100,6 +100,7 @@ pub(crate) struct AppView {
     pub(crate) status: SharedString,
     busy: bool,
     loading_more: bool,
+    pub(crate) mission_refreshing: bool,
     remember_password: bool,
     auto_login: bool,
     boot_progress: f32,
@@ -246,14 +247,29 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(400))
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let ready = this
+                    .update(cx, |this, _| {
+                        this.page == Page::Shell && !this.mission_refreshing
+                    })
+                    .ok()
+                    .unwrap_or(false);
+                if !ready {
+                    continue;
+                }
+                this.update(cx, |this, _| {
+                    this.mission_refreshing = true;
+                })
+                .ok();
+                let snapshot = cx
+                    .background_spawn(async move { (store::list_jobs(), rush::daemon_running()) })
                     .await;
                 this.update(cx, |this, cx| {
-                    if matches!(this.nav, Nav::Rush | Nav::Watch | Nav::Home) {
-                        this.refresh_mission();
-                        this.refresh_daemon_state();
-                        cx.notify();
-                    }
+                    this.mission_refreshing = false;
+                    this.mission.jobs = snapshot.0;
+                    this.mission.daemon_running = snapshot.1;
+                    cx.notify();
                 })
                 .ok();
             }
@@ -284,6 +300,7 @@ impl AppView {
             status: "正在初始化".into(),
             busy: false,
             loading_more: false,
+            mission_refreshing: false,
             remember_password: saved.remember_password,
             auto_login: saved.auto_login,
             boot_progress: 0.0,
@@ -383,8 +400,7 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.accept_snapshot(boot.snapshot, 0);
-                                this.refresh_daemon_state();
-                                this.refresh_mission();
+                                this.refresh_queue_async(cx);
                                 cx.notify();
                             })
                             .ok();
@@ -401,7 +417,7 @@ impl AppView {
                                 };
                                 this.page = Page::Login;
                                 this.pending_size = Some(size(px(460.), px(520.)));
-                                this.refresh_daemon_state();
+                                this.refresh_queue_async(cx);
                                 cx.notify();
                             })
                             .ok();
@@ -467,8 +483,7 @@ impl AppView {
                 match result {
                     Ok((snapshot, latency)) => {
                         this.accept_snapshot(snapshot, latency);
-                        this.refresh_daemon_state();
-                        this.refresh_mission();
+                        this.refresh_queue_async(cx);
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -513,14 +528,12 @@ impl AppView {
                 self.load_timetable(cx);
             }
             Nav::Rush | Nav::Watch => {
-                self.refresh_daemon_state();
-                self.refresh_mission();
+                self.refresh_queue_async(cx);
                 self.reload_selected(cx);
                 self.load_timetable(cx);
             }
             Nav::Home | Nav::Settings => {
-                self.refresh_daemon_state();
-                self.refresh_mission();
+                self.refresh_queue_async(cx);
                 cx.notify();
             }
         }
@@ -884,7 +897,6 @@ impl AppView {
     }
 
     fn logout(&mut self, cx: &mut Context<Self>) {
-        let _ = link::logout();
         self.session = None;
         self.course_page.courses.clear();
         self.selected.clear();
@@ -894,6 +906,13 @@ impl AppView {
         self.status = "已退出".into();
         self.pending_size = Some(size(px(460.), px(520.)));
         cx.notify();
+        cx.spawn(async move |_, cx| {
+            cx.background_spawn(async move {
+                let _ = link::logout();
+            })
+            .await;
+        })
+        .detach();
     }
 
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1218,7 +1237,6 @@ impl AppView {
     }
 
     fn home_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_mission();
         let latency = self
             .latency_ms
             .map(|value| format!("{value} ms"))
@@ -1326,24 +1344,14 @@ impl AppView {
                                     .primary()
                                     .label("启动 Daemon")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        match rush::start_daemon() {
-                                            Ok(()) => this.status = "已请求启动 Daemon".into(),
-                                            Err(err) => this.status = err.into(),
-                                        }
-                                        this.refresh_daemon_state();
-                                        this.refresh_mission();
-                                        cx.notify();
+                                        this.start_daemon_async(cx);
                                     })),
                             )
                             .child(
                                 Button::new("home-daemon-stop")
                                     .label("关闭 Daemon")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        rush::stop_daemon();
-                                        this.status = "已请求关闭 Daemon".into();
-                                        this.refresh_daemon_state();
-                                        this.refresh_mission();
-                                        cx.notify();
+                                        this.stop_daemon_async(cx);
                                     })),
                             ),
                     )
@@ -1912,22 +1920,14 @@ impl AppView {
                                         .primary()
                                         .label("启动 Daemon")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            match rush::start_daemon() {
-                                                Ok(()) => this.status = "已请求启动 Daemon".into(),
-                                                Err(err) => this.status = err.into(),
-                                            }
-                                            this.refresh_daemon_state();
-                                            cx.notify();
+                                            this.start_daemon_async(cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("settings-daemon-stop")
                                         .label("停止 Daemon")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            rush::stop_daemon();
-                                            this.status = "已请求停止 Daemon".into();
-                                            this.refresh_daemon_state();
-                                            cx.notify();
+                                            this.stop_daemon_async(cx);
                                         })),
                                 ),
                         ),

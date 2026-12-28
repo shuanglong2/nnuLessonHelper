@@ -30,16 +30,62 @@ impl MissionUi {
 }
 
 impl AppView {
-    pub(crate) fn refresh_mission(&mut self) {
-        self.mission.jobs = store::list_jobs();
+    pub(crate) fn refresh_queue_async(&mut self, cx: &mut Context<Self>) {
+        if self.mission_refreshing {
+            return;
+        }
+        self.mission_refreshing = true;
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_spawn(async move { (store::list_jobs(), rush::daemon_running()) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.mission_refreshing = false;
+                this.mission.jobs = snapshot.0;
+                this.mission.daemon_running = snapshot.1;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    pub(crate) fn refresh_daemon_state(&mut self) {
-        self.mission.daemon_running = rush::daemon_running();
+    pub(crate) fn start_daemon_async(&mut self, cx: &mut Context<Self>) {
+        self.status = "正在启动 Daemon".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { rush::start_daemon() })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.status = "已启动 Daemon".into(),
+                    Err(err) => this.status = err.into(),
+                }
+                cx.notify();
+            })
+            .ok();
+            this.update(cx, |this, cx| this.refresh_queue_async(cx)).ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_daemon_async(&mut self, cx: &mut Context<Self>) {
+        self.status = "正在关闭 Daemon".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move { rush::stop_daemon() }).await;
+            this.update(cx, |this, cx| {
+                this.status = "已关闭 Daemon".into();
+                cx.notify();
+            })
+            .ok();
+            this.update(cx, |this, cx| this.refresh_queue_async(cx)).ok();
+        })
+        .detach();
     }
 
     pub(crate) fn queue_page(&mut self, kind: JobKind, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_mission();
         let mut list = div().flex().flex_col().gap_2();
         let jobs: Vec<_> = self
             .mission
@@ -122,8 +168,7 @@ impl AppView {
                                     )
                                     .child(Button::new("queue-refresh").label("刷新").on_click(
                                         cx.listener(|this, _, _, cx| {
-                                            this.refresh_mission();
-                                            cx.notify();
+                                            this.refresh_queue_async(cx);
                                         }),
                                     )),
                             ),
@@ -288,18 +333,30 @@ impl AppView {
                             .label("启动")
                             .disabled(!job.status.can_start())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if link::start_job(&start_id) {
-                                    this.refresh_daemon_state();
-                                    this.status = if this.mission.daemon_running {
-                                        "任务已启动".into()
-                                    } else {
-                                        "任务已启动, 请到主页启动 Daemon".into()
-                                    };
-                                } else {
-                                    this.status = "当前状态不能启动".into();
-                                }
-                                this.refresh_mission();
+                                let id = start_id.clone();
+                                this.status = "正在启动任务".into();
                                 cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let started = cx
+                                        .background_spawn(async move { link::start_job(&id) })
+                                        .await;
+                                    this.update(cx, |this, cx| {
+                                        this.status = if started {
+                                            if this.mission.daemon_running {
+                                                "任务已启动".into()
+                                            } else {
+                                                "任务已启动, 请到主页启动 Daemon".into()
+                                            }
+                                        } else {
+                                            "当前状态不能启动".into()
+                                        };
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    this.update(cx, |this, cx| this.refresh_queue_async(cx))
+                                        .ok();
+                                })
+                                .detach();
                             })),
                     )
                     .child(
@@ -307,13 +364,24 @@ impl AppView {
                             .label("暂停")
                             .disabled(!job.status.can_pause())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if link::pause_job(&pause_id) {
-                                    this.status = "任务已暂停".into();
-                                } else {
-                                    this.status = "当前状态不能暂停".into();
-                                }
-                                this.refresh_mission();
-                                cx.notify();
+                                let id = pause_id.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let paused = cx
+                                        .background_spawn(async move { link::pause_job(&id) })
+                                        .await;
+                                    this.update(cx, |this, cx| {
+                                        this.status = if paused {
+                                            "任务已暂停".into()
+                                        } else {
+                                            "当前状态不能暂停".into()
+                                        };
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    this.update(cx, |this, cx| this.refresh_queue_async(cx))
+                                        .ok();
+                                })
+                                .detach();
                             })),
                     )
                     .child(
@@ -322,14 +390,25 @@ impl AppView {
                             .label("删除")
                             .disabled(!job.status.can_delete())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if link::delete_job(&delete_id) {
-                                    this.mission.expanded.retain(|item| item != &delete_id);
-                                    this.status = "任务已删除".into();
-                                } else {
-                                    this.status = "执行中的任务不能删除".into();
-                                }
-                                this.refresh_mission();
-                                cx.notify();
+                                let id = delete_id.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let deleted = cx
+                                        .background_spawn(async move { link::delete_job(&id) })
+                                        .await;
+                                    this.update(cx, |this, cx| {
+                                        if deleted {
+                                            this.mission.expanded.retain(|item| item != &id);
+                                            this.status = "任务已删除".into();
+                                        } else {
+                                            this.status = "执行中的任务不能删除".into();
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    this.update(cx, |this, cx| this.refresh_queue_async(cx))
+                                        .ok();
+                                })
+                                .detach();
                             })),
                     )
                     .child(

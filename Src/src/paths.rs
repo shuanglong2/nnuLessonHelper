@@ -19,6 +19,10 @@ pub fn auth_path() -> PathBuf {
     exe_dir().join("auth.json")
 }
 
+pub fn daemon_log() -> PathBuf {
+    exe_dir().join("daemon.log")
+}
+
 pub fn daemon_exe() -> PathBuf {
     exe_dir().join("Daemon.exe")
 }
