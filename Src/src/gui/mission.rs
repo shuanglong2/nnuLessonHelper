@@ -366,7 +366,7 @@ impl AppView {
                         Button::new(SharedString::from(format!("pause-{id}")))
                             .label("暂停")
                             .disabled(!job.status.can_pause())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_this, _, _, cx| {
                                 let id = pause_id.clone();
                                 cx.spawn(async move |this, cx| {
                                     let paused = cx
@@ -392,11 +392,12 @@ impl AppView {
                             .danger()
                             .label("删除")
                             .disabled(!job.status.can_delete())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_this, _, _, cx| {
                                 let id = delete_id.clone();
                                 cx.spawn(async move |this, cx| {
+                                    let job_id = id.clone();
                                     let deleted = cx
-                                        .background_spawn(async move { link::delete_job(&id) })
+                                        .background_spawn(async move { link::delete_job(&job_id) })
                                         .await;
                                     this.update(cx, |this, cx| {
                                         if deleted {
