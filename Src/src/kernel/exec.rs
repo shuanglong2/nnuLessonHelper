@@ -742,10 +742,7 @@ fn snapshot_start(
 ) -> Result<Vec<String>, String> {
     match snapshot_retry_for(school, session, pace, start_budget(pace)) {
         Ok(ids) => Ok(ids),
-        Err(_)
-            if pace.rush()
-                && !plan.steps.iter().any(|step| step.op == StepOp::Delete) =>
-        {
+        Err(_) if pace.rush() && !plan.steps.iter().any(|step| step.op == StepOp::Delete) => {
             Ok(Vec::new())
         }
         Err(err) => Err(err),

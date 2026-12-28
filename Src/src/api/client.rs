@@ -1348,12 +1348,7 @@ impl School {
         token: &str,
         teaching_class_id: &str,
     ) -> Result<bool, String> {
-        self.holds_class_timeout(
-            student,
-            token,
-            teaching_class_id,
-            Duration::from_secs(6),
-        )
+        self.holds_class_timeout(student, token, teaching_class_id, Duration::from_secs(6))
     }
 
     pub fn holds_class_timeout(
@@ -1370,7 +1365,10 @@ impl School {
             }
         };
         Ok(items.iter().any(|item| {
-            !item.is_test && item.teaching_class_id.eq_ignore_ascii_case(teaching_class_id)
+            !item.is_test
+                && item
+                    .teaching_class_id
+                    .eq_ignore_ascii_case(teaching_class_id)
         }))
     }
 
@@ -1453,8 +1451,7 @@ impl School {
             } else {
                 polls.is_multiple_of(2)
             };
-            if confirm_now && self.confirm_operate(student, token, teaching_class_id, add, quick)
-            {
+            if confirm_now && self.confirm_operate(student, token, teaching_class_id, add, quick) {
                 return Ok(ok.to_string());
             }
             std::thread::sleep(pause);
