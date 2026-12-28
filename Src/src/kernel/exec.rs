@@ -133,7 +133,7 @@ pub fn execute_rush_quick(
             let add_ok = &add_ok;
             let adds = &adds;
             let stop = stop.clone();
-            scope.spawn(|| {
+            scope.spawn(move || {
                 while !pace.expired()
                     && !stop.load(Ordering::SeqCst)
                     && !add_ok.load(Ordering::SeqCst)
