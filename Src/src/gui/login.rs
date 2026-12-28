@@ -31,7 +31,8 @@ impl LoginView {
             state
         });
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
-        let fresh = saved.username.is_empty() && saved.password.is_empty() && saved.token.is_empty();
+        let fresh =
+            saved.username.is_empty() && saved.password.is_empty() && saved.token.is_empty();
         Self {
             host,
             username,

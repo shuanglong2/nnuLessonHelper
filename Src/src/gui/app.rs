@@ -268,7 +268,8 @@ impl AppView {
                     }
                     if this.server_health.logged_in {
                         this.login_dismissed = false;
-                    } else if this.page == Page::Shell && !this.login_open && !this.login_dismissed {
+                    } else if this.page == Page::Shell && !this.login_open && !this.login_dismissed
+                    {
                         this.open_login_window(cx);
                     }
                     cx.notify();
@@ -361,11 +362,7 @@ impl AppView {
             }
             let _ = tx.send(BootEvent::Progress(72.0, "正在读取缓存".to_string()));
             match link::resume() {
-                Ok(snapshot)
-                    if link::health()
-                        .ok()
-                        .is_some_and(|health| health.logged_in) =>
-                {
+                Ok(snapshot) if link::health().ok().is_some_and(|health| health.logged_in) => {
                     let _ = tx.send(BootEvent::Progress(100.0, "已进入".to_string()));
                     let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
                 }
@@ -1794,11 +1791,7 @@ pub fn run() {
 
 fn login_window_options(cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
-            None,
-            size(px(420.), px(320.)),
-            cx,
-        )),
+        window_bounds: Some(WindowBounds::centered(None, size(px(420.), px(320.)), cx)),
         ..TitleBar::window_options()
     };
     if let Some(titlebar) = options.titlebar.as_mut() {
