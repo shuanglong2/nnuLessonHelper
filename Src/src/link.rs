@@ -78,7 +78,10 @@ pub fn cascade(kind: CourseKind) -> Result<CascadeCatalog, String> {
         .ok_or_else(|| "Daemon 没有返回筛选项".to_string())
 }
 
-pub fn test_classes(kind: CourseKind, teaching_class_id: &str) -> Result<Vec<TeachingClass>, String> {
+pub fn test_classes(
+    kind: CourseKind,
+    teaching_class_id: &str,
+) -> Result<Vec<TeachingClass>, String> {
     ipc::call_daemon(&DaemonRequest::TestClasses {
         kind,
         teaching_class_id: teaching_class_id.to_string(),

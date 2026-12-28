@@ -428,12 +428,8 @@ impl AppView {
                 .background_spawn(async move {
                     let started = Instant::now();
                     rush::start_daemon()?;
-                    let snapshot = link::login(
-                        username.trim(),
-                        &password,
-                        remember_password,
-                        auto_login,
-                    )?;
+                    let snapshot =
+                        link::login(username.trim(), &password, remember_password, auto_login)?;
                     Ok::<_, String>((snapshot, started.elapsed().as_millis()))
                 })
                 .await;
@@ -747,9 +743,7 @@ impl AppView {
             self.selected = cached;
         }
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { link::selected() })
-                .await;
+            let result = cx.background_spawn(async move { link::selected() }).await;
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
                     this.selected = items;
@@ -1253,11 +1247,9 @@ impl AppView {
                             } else {
                                 Tag::warning().child("未运行")
                             })
-                            .child(
-                                div().text_color(rgb(HINT)).child(
-                                    "启动 Helper 时会拉起 Daemon 和 OCR. 这里可以关闭或重新启动",
-                                ),
-                            ),
+                            .child(div().text_color(rgb(HINT)).child(
+                                "启动 Helper 时会拉起 Daemon 和 OCR. 这里可以关闭或重新启动",
+                            )),
                     )
                     .child(
                         div()
@@ -2457,9 +2449,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let class_id_for_query = class_id.clone();
             let result = cx
-                .background_spawn(async move {
-                    link::test_classes(kind, &class_id_for_query)
-                })
+                .background_spawn(async move { link::test_classes(kind, &class_id_for_query) })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;

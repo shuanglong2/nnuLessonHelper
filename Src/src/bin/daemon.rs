@@ -1,6 +1,6 @@
 use std::thread;
 
-use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions};
+use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
 use nnu_lesson_helper::auth::ocr;
 use nnu_lesson_helper::backend;
 use nnu_lesson_helper::ipc::{self, DaemonRequest, DaemonResponse};

@@ -2,7 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+use interprocess::local_socket::{GenericNamespaced, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
@@ -232,7 +232,9 @@ fn call_daemon_retry(request: &DaemonRequest, tries: u32) -> Result<DaemonRespon
     if response.ok {
         Ok(response)
     } else {
-        Err(response.error.unwrap_or_else(|| "Daemon 调用失败".to_string()))
+        Err(response
+            .error
+            .unwrap_or_else(|| "Daemon 调用失败".to_string()))
     }
 }
 
