@@ -954,65 +954,62 @@ impl AppView {
 
     fn nav_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        Sidebar::new("nav")
-            .w(px(248.))
-            .collapsible(false)
-            .child(
-                SidebarGroup::new("导航").child(
-                    SidebarMenu::new()
-                        .child(
-                            SidebarMenuItem::new("课程")
-                                .id("course")
-                                .icon(IconName::BookOpen)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Manual(_)))
-                                .children(
-                                    CourseKind::ALL
-                                        .into_iter()
-                                        .filter(|kind| {
-                                            *kind != CourseKind::School
-                                                && self.session.as_ref().is_none_or(|session| {
-                                                    kind.visible(&session.student)
-                                                })
-                                        })
-                                        .map(|kind| {
-                                            self.leaf_item(
-                                                kind.code(),
-                                                kind.short_label(),
-                                                IconName::BookOpen,
-                                                self.nav == Nav::Manual(kind),
-                                                Nav::Manual(kind),
-                                                entity.clone(),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(self.leaf_item(
-                            "rush",
-                            "抢课",
-                            IconName::Play,
-                            self.nav == Nav::Rush,
-                            Nav::Rush,
-                            entity.clone(),
-                        ))
-                        .child(self.leaf_item(
-                            "watch",
-                            "监视",
-                            IconName::Eye,
-                            self.nav == Nav::Watch,
-                            Nav::Watch,
-                            entity.clone(),
-                        ))
-                        .child(self.leaf_item(
-                            "settings",
-                            "高级",
-                            IconName::Settings,
-                            self.nav == Nav::Settings,
-                            Nav::Settings,
-                            entity,
-                        )),
-                ),
-            )
+        Sidebar::new("nav").w(px(248.)).collapsible(false).child(
+            SidebarGroup::new("导航").child(
+                SidebarMenu::new()
+                    .child(
+                        SidebarMenuItem::new("课程")
+                            .id("course")
+                            .icon(IconName::BookOpen)
+                            .default_open(true)
+                            .active(matches!(self.nav, Nav::Manual(_)))
+                            .children(
+                                CourseKind::ALL
+                                    .into_iter()
+                                    .filter(|kind| {
+                                        *kind != CourseKind::School
+                                            && self.session.as_ref().is_none_or(|session| {
+                                                kind.visible(&session.student)
+                                            })
+                                    })
+                                    .map(|kind| {
+                                        self.leaf_item(
+                                            kind.code(),
+                                            kind.short_label(),
+                                            IconName::BookOpen,
+                                            self.nav == Nav::Manual(kind),
+                                            Nav::Manual(kind),
+                                            entity.clone(),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.leaf_item(
+                        "rush",
+                        "抢课",
+                        IconName::Play,
+                        self.nav == Nav::Rush,
+                        Nav::Rush,
+                        entity.clone(),
+                    ))
+                    .child(self.leaf_item(
+                        "watch",
+                        "监视",
+                        IconName::Eye,
+                        self.nav == Nav::Watch,
+                        Nav::Watch,
+                        entity.clone(),
+                    ))
+                    .child(self.leaf_item(
+                        "settings",
+                        "高级",
+                        IconName::Settings,
+                        self.nav == Nav::Settings,
+                        Nav::Settings,
+                        entity,
+                    )),
+            ),
+        )
     }
 
     fn leaf_item(
@@ -1066,7 +1063,9 @@ impl AppView {
                     .child(format!("运行目录: {}", paths::exe_dir().display()))
                     .child(format!("缓存: {}", store::db_path().display()))
                     .child(store::note())
-                    .child("抢课任务只在 Daemon 内存中, 关闭 Helper 后丢失. 监视任务保存在 Cache.db")
+                    .child(
+                        "抢课任务只在 Daemon 内存中, 关闭 Helper 后丢失. 监视任务保存在 Cache.db",
+                    )
                     .child(kernel::note())
                     .child(if self.mission.daemon_running {
                         "Daemon 正在运行"
