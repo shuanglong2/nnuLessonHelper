@@ -283,7 +283,9 @@ impl AppView {
                     .timer(Duration::from_millis(500))
                     .await;
                 let ready = this
-                    .update(cx, |this, _| (!this.health_refreshing, this.session.is_none()))
+                    .update(cx, |this, _| {
+                        (!this.health_refreshing, this.session.is_none())
+                    })
                     .ok();
                 let Some((refreshing_ok, need_snapshot)) = ready else {
                     continue;
@@ -435,7 +437,8 @@ impl AppView {
                         let _ = tx.send(BootEvent::Progress(100.0, "已进入, 等待登录".to_string()));
                         let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
                     } else {
-                        let _ = tx.send(BootEvent::NeedLogin("已进入, 请登录后同步课程".to_string()));
+                        let _ =
+                            tx.send(BootEvent::NeedLogin("已进入, 请登录后同步课程".to_string()));
                     }
                 }
             }
@@ -1032,11 +1035,9 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(
-                    div()
-                        .text_color(rgb(HINT))
-                        .child("登录和操作已分开. 未登录或服务器离线时仍可查询缓存、添加和编辑监视任务"),
-                )
+                .child(div().text_color(rgb(HINT)).child(
+                    "登录和操作已分开. 未登录或服务器离线时仍可查询缓存、添加和编辑监视任务",
+                ))
                 .child(Input::new(&self.username))
                 .child(
                     Input::new(&self.password)
@@ -2680,7 +2681,11 @@ impl Render for AppView {
             .latency_ms
             .map(|value| format!("{value} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let server_color = if self.server_health.online { GREEN } else { ORANGE };
+        let server_color = if self.server_health.online {
+            GREEN
+        } else {
+            ORANGE
+        };
         div()
             .relative()
             .flex()

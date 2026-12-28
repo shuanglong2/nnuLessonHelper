@@ -2101,7 +2101,10 @@ fn probe_batch() -> Result<(BatchView, String), String> {
             .build()
             .unwrap_or_else(|_| Client::new())
     });
-    let url = format!("{BASE}/sys/xsxkapp/elective/batch.do?timestamp={}", now_ms());
+    let url = format!(
+        "{BASE}/sys/xsxkapp/elective/batch.do?timestamp={}",
+        now_ms()
+    );
     let text = client
         .get(url)
         .send()

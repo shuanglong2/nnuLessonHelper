@@ -173,9 +173,11 @@ pub fn enqueue(
         Ok(response) => response
             .job
             .ok_or_else(|| "Daemon 没有返回任务".to_string()),
-        Err(_) if kind == JobKind::Watch => {
-            Ok(watch::enqueue(plan, watch_spec.unwrap_or_default(), open_at))
-        }
+        Err(_) if kind == JobKind::Watch => Ok(watch::enqueue(
+            plan,
+            watch_spec.unwrap_or_default(),
+            open_at,
+        )),
         Err(err) => Err(err),
     }
 }
