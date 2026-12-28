@@ -53,7 +53,7 @@ Src/src/
 
 ## 编译
 
-本地不编译. `OCR.exe` 来自独立仓库, 编译一次后放在 `Publish` 即可. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-latest` 上用固定的 Rust 1.101.0 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件, 保留已有 `OCR.exe`. 依赖和已编译 crate 走 Actions Cache, 工具链升级前不会整库重编.
+本地不编译. `OCR.exe` 来自独立仓库, 编译一次后放在 `Publish` 即可. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件, 保留已有 `OCR.exe`. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
 ## OCR 管道
 

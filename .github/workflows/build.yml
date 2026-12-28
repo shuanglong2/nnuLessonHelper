@@ -11,39 +11,41 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.101.0"
+          toolchain: stable
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
 
-      - name: keep only pinned toolchain
+      - name: keep only latest stable toolchain
         shell: pwsh
         run: |
           rustup toolchain list
-          $keep = '1.101.0-x86_64-pc-windows-msvc'
+          rustup update stable
+          rustup default stable
+          $keep = (rustup toolchain list | ForEach-Object { ($_ -split '\s+')[0] } | Where-Object { $_ -like 'stable-*' } | Select-Object -First 1)
           foreach ($line in (rustup toolchain list)) {
             $name = ($line -split '\s+')[0]
             if ($name -and $name -ne $keep) {
               rustup toolchain uninstall $name
             }
           }
-          rustup default 1.101.0
           rustup toolchain list
-          if (-not (rustc -vV | Select-String 'release: 1.101.0')) {
-            throw 'expected pinned rustc 1.101.0'
+          rustc -vV
+          if (-not (rustc -vV | Select-String 'host: x86_64-pc-windows-msvc')) {
+            throw 'expected MSVC host toolchain'
           }
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: Src
           cache-on-failure: true
-          prefix-key: v1-win-x64-release
+          prefix-key: v2-win-x64-release
           cache-workspace-crates: true
           cache-all-crates: true
 
@@ -53,28 +55,39 @@ jobs:
           rustc -vV
           cargo -vV
           cmake --version
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Write-Host "Visual Studio: $vs"
+          $msvcRoot = Join-Path $vs 'VC\Tools\MSVC'
+          $msvc = Get-ChildItem $msvcRoot | Sort-Object Name -Descending | Select-Object -First 1
+          Write-Host "MSVC toolset: $($msvc.Name)"
+          $cl = Join-Path $msvc.FullName 'bin\Hostx64\x64\cl.exe'
+          & $cl 2>&1 | Select-Object -First 3
           if (-not (rustc -vV | Select-String 'host: x86_64-pc-windows-msvc')) {
             throw 'expected MSVC host toolchain'
-          }
-          if (-not (rustc -vV | Select-String 'release: 1.101.0')) {
-            throw 'expected pinned rustc 1.101.0'
           }
 
       - name: format
         working-directory: Src
         run: cargo fmt --all -- --check
 
+      - name: update lock
+        working-directory: Src
+        env:
+          CARGO_TERM_COLOR: always
+        run: cargo update
+
       - name: clippy
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-        run: cargo clippy --release --locked --target x86_64-pc-windows-msvc --all-targets -- --no-deps
+        run: cargo clippy --release --target x86_64-pc-windows-msvc --all-targets -- --no-deps
 
       - name: release
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: stage
         shell: pwsh
@@ -82,6 +95,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item Src\target\x86_64-pc-windows-msvc\release\Helper.exe dist\Helper.exe
           Copy-Item Src\target\x86_64-pc-windows-msvc\release\Daemon.exe dist\Daemon.exe
+          Copy-Item Src\Cargo.lock dist\Cargo.lock
           Get-ChildItem dist | Format-List Name, Length, LastWriteTime
 
       - uses: actions/upload-artifact@v7
