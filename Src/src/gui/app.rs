@@ -523,7 +523,6 @@ impl AppView {
                 self.refresh_mission();
                 cx.notify();
             }
-            _ => cx.notify(),
         }
     }
 

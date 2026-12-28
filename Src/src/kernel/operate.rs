@@ -160,10 +160,9 @@ fn operate_with_stop(
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        let stop_confirm = stop.clone();
         scope.spawn(|| {
             loop {
-                if stop_confirm.load(Ordering::SeqCst) || expired(deadline_ms, offset_ms) {
+                if stop.load(Ordering::SeqCst) || expired(deadline_ms, offset_ms) {
                     break;
                 }
                 if failed.lock().ok().and_then(|guard| guard.clone()).is_some() {
