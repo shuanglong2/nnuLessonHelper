@@ -6,19 +6,14 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::OCR_CHARSET;
-use crate::paths;
 
 const PING_KEEPALIVE: Duration = Duration::from_secs(30);
+const OCR_HOST: &str = "140.210.15.180";
+const OCR_PORT: u16 = 17891;
+const OCR_HEADER: &str = "X-Token";
+const OCR_TOKEN: &str = "fba082d8f9a9b4da5ddd346b941f52f1c5f4182a75ac01a0";
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
-
-#[derive(Clone)]
-struct OcrConfig {
-    host: String,
-    port: u16,
-    header: String,
-    token: String,
-}
 
 #[derive(Serialize)]
 struct RecognizeRequest {
@@ -68,24 +63,22 @@ pub fn start_keepalive() {
 }
 
 pub fn ping() -> Result<(), String> {
-    let config = load_config()?;
     let response = client()
-        .get(format!("http://{}:{}/ping", config.host, config.port))
-        .header(&config.header, &config.token)
+        .get(format!("http://{OCR_HOST}:{OCR_PORT}/ping"))
+        .header(OCR_HEADER, OCR_TOKEN)
         .send()
         .map_err(|err| format!("连接远程 OCR 失败: {err}"))?;
     parse_ok(response).map(|_| ())
 }
 
 pub fn recognize(image: &[u8]) -> Result<String, String> {
-    let config = load_config()?;
     let body = RecognizeRequest {
         image: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image),
         charset: OCR_CHARSET.to_string(),
     };
     let response = client()
-        .post(format!("http://{}:{}/recognize", config.host, config.port))
-        .header(&config.header, &config.token)
+        .post(format!("http://{OCR_HOST}:{OCR_PORT}/recognize"))
+        .header(OCR_HEADER, OCR_TOKEN)
         .json(&body)
         .send()
         .map_err(|err| format!("远程 OCR 识别失败: {err}"))?;
@@ -119,45 +112,5 @@ fn client() -> &'static Client {
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .expect("OCR HTTP client")
-    })
-}
-
-fn load_config() -> Result<OcrConfig, String> {
-    let path = paths::ocr_config();
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| format!("找不到 OCR 配置 {}", path.display()))?;
-    let mut host = String::new();
-    let mut port = 0u16;
-    let mut header = "X-Token".to_string();
-    let mut token = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "Host" => host = value.trim().to_string(),
-            "Port" => {
-                port = value
-                    .trim()
-                    .parse()
-                    .map_err(|_| "OCR 配置 Port 无效".to_string())?;
-            }
-            "Header" => header = value.trim().to_string(),
-            "Token" => token = value.trim().to_string(),
-            _ => {}
-        }
-    }
-    if host.is_empty() || port == 0 || token.is_empty() || header.is_empty() {
-        return Err("OCR 配置不完整".to_string());
-    }
-    Ok(OcrConfig {
-        host,
-        port,
-        header,
-        token,
     })
 }
