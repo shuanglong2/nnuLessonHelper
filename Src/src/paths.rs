@@ -40,15 +40,6 @@ pub fn spawn(exe: &Path, args: &[&str]) -> Result<Child, String> {
         .map_err(|err| format!("启动 {} 失败: {err}", exe.display()))
 }
 
-pub fn kill_exe(exe: &Path) {
-    #[cfg(windows)]
-    windows_kill::kill_exe(exe);
-    #[cfg(not(windows))]
-    {
-        let _ = exe;
-    }
-}
-
 pub fn wait_exe_gone(exe: &Path, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -63,7 +54,7 @@ pub fn wait_exe_gone(exe: &Path, timeout: Duration) -> bool {
 pub fn exe_running(exe: &Path) -> bool {
     #[cfg(windows)]
     {
-        windows_kill::exe_running(exe)
+        windows_proc::exe_running(exe)
     }
     #[cfg(not(windows))]
     {
@@ -73,13 +64,12 @@ pub fn exe_running(exe: &Path) -> bool {
 }
 
 #[cfg(windows)]
-mod windows_kill {
+mod windows_proc {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::Path;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -108,29 +98,17 @@ mod windows_kill {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
-        fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
     }
 
     pub fn exe_running(exe: &Path) -> bool {
-        !matching_pids(exe).is_empty()
-    }
-
-    pub fn kill_exe(exe: &Path) {
-        for pid in matching_pids(exe) {
-            terminate(pid);
-        }
-    }
-
-    fn matching_pids(exe: &Path) -> Vec<u32> {
         let target = normalize(exe);
         let self_pid = unsafe { GetCurrentProcessId() };
-        let mut pids = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap as isize == -1 {
-                return pids;
+                return false;
             }
             let mut entry = ProcessEntry32W {
                 dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
@@ -151,13 +129,14 @@ mod windows_kill {
                     && pid != self_pid
                     && process_path(pid).is_some_and(|path| normalize(&path) == target)
                 {
-                    pids.push(pid);
+                    CloseHandle(snap);
+                    return true;
                 }
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
         }
-        pids
+        false
     }
 
     fn process_path(pid: u32) -> Option<std::path::PathBuf> {
@@ -176,17 +155,6 @@ mod windows_kill {
             Some(std::path::PathBuf::from(OsString::from_wide(
                 &buf[..size as usize],
             )))
-        }
-    }
-
-    fn terminate(pid: u32) {
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if handle.is_null() {
-                return;
-            }
-            let _ = TerminateProcess(handle, 1);
-            CloseHandle(handle);
         }
     }
 

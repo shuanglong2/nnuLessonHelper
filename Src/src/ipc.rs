@@ -263,6 +263,24 @@ pub fn ocr_ping() -> Result<(), String> {
     }
 }
 
+pub fn ocr_shutdown() -> Result<(), String> {
+    let mut stream = connect_retry(&ocr_pipe(), 8)?;
+    write_json(
+        &mut stream,
+        &OcrRequest {
+            op: "shutdown".to_string(),
+            image: None,
+            charset: None,
+        },
+    )?;
+    let response: OcrResponse = read_json(&mut stream)?;
+    if response.ok {
+        Ok(())
+    } else {
+        Err(response.error.unwrap_or_else(|| "OCR 关闭失败".to_string()))
+    }
+}
+
 pub fn ocr_recognize(image: &[u8]) -> Result<String, String> {
     let mut stream = connect_retry(&ocr_pipe(), 20)?;
     write_json(

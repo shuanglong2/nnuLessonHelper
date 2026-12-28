@@ -16,7 +16,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 - `Daemon.exe`: 登录、查询、选课、退课、抢课和监视
 - `OCR.exe`: 独立验证码识别, 由 Daemon 拉起
 
-运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR. 关闭 Helper 时会结束同目录的 Daemon 和 OCR.
+运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, Daemon 再通知 OCR 自行退出.
 
 三者用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开.
 
@@ -61,5 +61,6 @@ Src/src/
 
 - `{"op":"ping"}`
 - `{"op":"recognize","image":"<base64>","charset":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`
+- `{"op":"shutdown"}`
 
 默认识别数字和大写字母.

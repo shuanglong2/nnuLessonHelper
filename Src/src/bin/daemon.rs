@@ -40,9 +40,8 @@ fn start_ocr() -> Result<(), String> {
 }
 
 fn stop_ocr() {
-    let exe = paths::ocr_exe();
-    paths::kill_exe(&exe);
-    let _ = paths::wait_exe_gone(&exe, std::time::Duration::from_millis(800));
+    let _ = ipc::ocr_shutdown();
+    let _ = paths::wait_exe_gone(&paths::ocr_exe(), std::time::Duration::from_millis(1500));
 }
 
 fn serve() -> Result<(), String> {

@@ -344,10 +344,16 @@ pub fn daemon_running() -> bool {
 }
 
 pub fn start_daemon() -> Result<(), String> {
+    start_daemon_with(|_, _| {})
+}
+
+pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String> {
     if EXITING.load(Ordering::SeqCst) {
         return Err("Helper 正在退出".to_string());
     }
+    report(18.0, "正在检查 Daemon");
     if daemon_running() {
+        report(62.0, "Daemon 已就绪");
         return Ok(());
     }
     let ocr = paths::ocr_exe();
@@ -358,30 +364,40 @@ pub fn start_daemon() -> Result<(), String> {
     if !exe.is_file() {
         return Err(format!("找不到 {}", exe.display()));
     }
+    report(28.0, "正在启动 Daemon");
     paths::spawn(&exe, &[])?;
-    for _ in 0..400 {
+    for step in 0..400 {
         if EXITING.load(Ordering::SeqCst) {
             stop_daemon();
             return Err("Helper 正在退出".to_string());
         }
         if daemon_running() {
+            report(62.0, "Daemon 已就绪");
             return Ok(());
         }
+        let progress = 32.0 + (step as f32 / 400.0) * 28.0;
+        report(progress, "正在等待 Daemon 和 OCR");
         thread::sleep(Duration::from_millis(50));
     }
     Err("Daemon 管道没有就绪".to_string())
 }
 
 pub fn stop_daemon() {
-    crate::link::shutdown();
     let daemon = paths::daemon_exe();
     let ocr = paths::ocr_exe();
-    if !paths::wait_exe_gone(&daemon, Duration::from_millis(800)) {
-        paths::kill_exe(&daemon);
-        let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(800));
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if daemon_running() {
+            crate::link::shutdown();
+            break;
+        }
+        if !paths::exe_running(&daemon) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    paths::kill_exe(&ocr);
-    let _ = paths::wait_exe_gone(&ocr, Duration::from_millis(800));
+    let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
+    let _ = paths::wait_exe_gone(&ocr, Duration::from_millis(2000));
 }
 
 pub fn stop_for_exit() {

@@ -103,6 +103,7 @@ pub(crate) struct AppView {
     remember_password: bool,
     auto_login: bool,
     boot_progress: f32,
+    boot_stage: u8,
     pending_size: Option<Size<Pixels>>,
     pub(crate) session: Option<Session>,
     page: Page,
@@ -270,6 +271,7 @@ impl AppView {
             remember_password: saved.remember_password,
             auto_login: saved.auto_login,
             boot_progress: 0.0,
+            boot_stage: 0,
             pending_size: None,
             session: None,
             page: Page::Boot,
@@ -316,16 +318,20 @@ impl AppView {
         self.busy = true;
         self.page = Page::Boot;
         self.boot_progress = 8.0;
-        self.status = "正在初始化".into();
+        self.boot_stage = 0;
+        self.status = "正在启动".into();
+        self.pending_size = Some(size(px(520.), px(360.)));
         cx.notify();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(BootEvent::Progress(20.0, "正在启动 Daemon".to_string()));
-            if let Err(err) = rush::start_daemon() {
+            let progress_tx = tx.clone();
+            if let Err(err) = rush::start_daemon_with(move |value, text| {
+                let _ = progress_tx.send(BootEvent::Progress(value, text.to_string()));
+            }) {
                 let _ = tx.send(BootEvent::Failed(err));
                 return;
             }
-            let _ = tx.send(BootEvent::Progress(70.0, "正在恢复登录".to_string()));
+            let _ = tx.send(BootEvent::Progress(72.0, "正在恢复登录".to_string()));
             match link::resume() {
                 Ok(snapshot) => {
                     let _ = tx.send(BootEvent::Progress(100.0, "登录成功".to_string()));
@@ -344,6 +350,13 @@ impl AppView {
                         BootEvent::Progress(value, text) => {
                             this.update(cx, |this, cx| {
                                 this.boot_progress = value;
+                                this.boot_stage = if value >= 70.0 {
+                                    2
+                                } else if value >= 28.0 {
+                                    1
+                                } else {
+                                    0
+                                };
                                 this.status = text.into();
                                 cx.notify();
                             })
@@ -875,6 +888,42 @@ impl AppView {
     }
 
     fn boot_page(&self) -> impl IntoElement {
+        let steps = [
+            (0, "启动后台服务"),
+            (1, "等待 Daemon 和 OCR"),
+            (2, "恢复登录状态"),
+        ];
+        let mut step_list = div().flex().flex_col().gap_2();
+        for (index, label) in steps {
+            let done = self.boot_stage > index || self.boot_progress >= 100.0;
+            let active = self.boot_stage == index && self.boot_progress < 100.0;
+            let color = if done {
+                GREEN
+            } else if active {
+                PURPLE
+            } else {
+                LINE
+            };
+            let mark = if done {
+                "完成"
+            } else if active {
+                "进行中"
+            } else {
+                "等待"
+            };
+            step_list = step_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(if active || done { TEXT } else { HINT }))
+                            .child(label),
+                    )
+                    .child(div().text_color(rgb(color)).child(mark)),
+            );
+        }
         div()
             .flex()
             .flex_col()
@@ -883,19 +932,21 @@ impl AppView {
             .justify_center()
             .bg(rgb(BG))
             .child(
-                div()
-                    .w(px(360.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(div().text_color(rgb(TEXT)).child("正在初始化"))
-                    .child(div().text_color(rgb(HINT)).child(self.status.clone()))
-                    .child(Progress::new("boot-progress").value(self.boot_progress))
-                    .child(
-                        div()
-                            .text_color(rgb(HINT))
-                            .child(format!("{}%", self.boot_progress.round() as i32)),
-                    ),
+                GroupBox::new().fill().w(px(400.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(div().text_color(rgb(TEXT)).child("选课助手"))
+                        .child(div().text_color(rgb(HINT)).child(self.status.clone()))
+                        .child(step_list)
+                        .child(Progress::new("boot-progress").value(self.boot_progress))
+                        .child(
+                            div()
+                                .text_color(rgb(HINT))
+                                .child(format!("{}%", self.boot_progress.round() as i32)),
+                        ),
+                ),
             )
     }
 
@@ -2583,7 +2634,7 @@ pub fn run() {
         })
         .detach();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(280.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(520.), px(360.)), cx)),
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
