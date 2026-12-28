@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{self, School, Session};
 use crate::backend;
+use crate::health;
 use crate::ipc;
 use crate::kernel::{self, Plan, WatchSpec};
 use crate::paths;
 use crate::store::{self, Job, JobKind, JobOp, JobStatus, JobStyle, OpStatus};
+use crate::sync;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -257,12 +259,14 @@ fn tick(
 
 pub fn request_stop() {
     STOP.store(true, Ordering::Relaxed);
+    health::stop();
     stop_all_jobs();
     kernel::stop_poller();
 }
 
 pub fn run_loop(once: bool) {
     STOP.store(false, Ordering::Relaxed);
+    store::purge_rush_jobs();
     recover_interrupted();
     let mut live: Option<(School, Session)> = None;
     let mut watch_clock = HashMap::new();
@@ -271,9 +275,40 @@ pub fn run_loop(once: bool) {
     let mut last_watch_refresh = 0i64;
     let mut aligned_open: Option<i64> = None;
     let mut aligned_edge = false;
+    let mut was_online = health::online();
     loop {
         if STOP.load(Ordering::Relaxed) {
             break;
+        }
+        if !health::online() {
+            freeze_jobs("服务器离线, 已冻结");
+            if live.is_some() {
+                backend::clear_live();
+                live = None;
+                clock.ready = false;
+            }
+            was_online = false;
+            if once {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if !was_online {
+            crate::log::write("服务器已恢复, 正在重新登录");
+            was_online = true;
+            clock.ready = false;
+        }
+        if live.is_none()
+            && backend::live_pair().is_none()
+            && let Err(err) = backend::relogin()
+        {
+            freeze_jobs(&format!("等待登录: {err}"));
+            if once {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
         }
         match refresh_live(&mut live) {
             Ok(()) => {
@@ -386,6 +421,9 @@ pub fn run_loop(once: bool) {
                         } else {
                             kernel::stop_poller();
                         }
+                        if !preparing && !rush_busy() {
+                            sync::sync_if_due(school, session);
+                        }
                         if tick(school, session, &clock, &mut watch_clock) {
                             lost = true;
                         }
@@ -408,7 +446,7 @@ pub fn run_loop(once: bool) {
                 }
             }
             Err(err) => {
-                crate::log::write(&format!("Daemon 等待登录: {err}"));
+                freeze_jobs(&format!("等待登录: {err}"));
             }
         }
         if once {
@@ -543,7 +581,20 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
     }
 }
 
+fn freeze_jobs(message: &str) {
+    for mut job in store::list_jobs() {
+        if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) {
+            job.status = JobStatus::Waiting;
+            job.message = message.to_string();
+            store::put_job(&job);
+        }
+    }
+}
+
 fn loop_wait(clock: &SchoolClock, session: Option<&Session>) -> Duration {
+    if !health::online() {
+        return Duration::from_millis(500);
+    }
     if rush_busy() {
         return Duration::from_millis(20);
     }

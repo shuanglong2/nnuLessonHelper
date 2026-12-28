@@ -11,7 +11,7 @@ use super::quick::QuickView;
 use crate::kernel::StepOp;
 use crate::link;
 use crate::rush;
-use crate::store::{self, Job, JobKind, JobStatus, OpStatus};
+use crate::store::{Job, JobKind, JobStatus, OpStatus};
 
 pub struct MissionUi {
     pub jobs: Vec<Job>,
@@ -37,7 +37,7 @@ impl AppView {
         self.mission_refreshing = true;
         cx.spawn(async move |this, cx| {
             let snapshot = cx
-                .background_spawn(async move { (store::list_jobs(), rush::daemon_running()) })
+                .background_spawn(async move { (link::list_jobs(), rush::daemon_running()) })
                 .await;
             this.update(cx, |this, cx| {
                 this.mission_refreshing = false;

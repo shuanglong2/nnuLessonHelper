@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -11,6 +11,18 @@ use crate::phase::SelectPhase;
 
 const BASE: &str = "https://xsxk.nnu.edu.cn/xsxkapp";
 const PAGE_SIZE: u32 = 10;
+static PROBE: OnceLock<Client> = OnceLock::new();
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BatchView {
+    pub name: String,
+    pub type_code: String,
+    pub type_name: String,
+    pub begin_time: String,
+    pub end_time: String,
+    pub current_time: String,
+    pub can_select: bool,
+}
 
 #[derive(Clone, Default)]
 struct CookieJar {
@@ -485,7 +497,12 @@ impl School {
     }
 
     pub fn refresh_student(&self, session: &mut Session) -> Result<(), String> {
-        session.student = self.student(&session.student.number, &session.token)?;
+        let mut student = self.student(&session.student.number, &session.token)?;
+        if crate::store::batch_missing(&student) {
+            crate::store::keep_batch(&mut student, &session.student);
+        }
+        self.apply_cached_batch(&mut student);
+        session.student = student;
         Ok(())
     }
 
@@ -494,7 +511,8 @@ impl School {
             return Err("保存的登录信息不足".to_string());
         }
         self.jar.import(cookies);
-        let student = self.student(username.trim(), token.trim())?;
+        let mut student = self.student(username.trim(), token.trim())?;
+        self.apply_cached_batch(&mut student);
         self.enter_elective(&student, token.trim())?;
         Ok(Session {
             token: token.trim().to_string(),
@@ -574,7 +592,8 @@ impl School {
             .as_str()
             .ok_or("登录成功但没有 token")?
             .to_string();
-        let student = self.student(&number, &token)?;
+        let mut student = self.student(&number, &token)?;
+        self.apply_cached_batch(&mut student);
         self.enter_elective(&student, &token)?;
         Ok(Session { token, student })
     }
@@ -595,7 +614,7 @@ impl School {
         let campus_name = campus_label(&campus, data);
         let batch_name = batch.map(|item| text(item, "name")).unwrap_or_default();
         let term_label = term_label(batch, &batch_name, &campus_name);
-        Ok(Student {
+        let mut student = Student {
             name: text(data, "name"),
             number: first_text(data, &["number", "code"]),
             college: text(data, "collegeName"),
@@ -616,8 +635,10 @@ impl School {
                 .map(|item| text(item, "tacticName"))
                 .unwrap_or_default(),
             can_select: batch
-                .map(|item| scalar(item, "canSelect"))
-                .is_some_and(|value| value == "1"),
+                .map(|item| {
+                    scalar(item, "canSelect") == "1" || scalar(item, "canSelectCurrent") == "1"
+                })
+                .unwrap_or(false),
             display_sport: display_on(batch, "displayTYKC"),
             display_minor: display_on(batch, "displayFX") || display_on(batch, "displayFXKC"),
             display_micro: display_on(batch, "displayWZYKC"),
@@ -631,7 +652,9 @@ impl School {
             current_time: batch
                 .map(|item| first_text(item, &["currentTime", "nowTime", "sysTime"]))
                 .unwrap_or_default(),
-        })
+        };
+        self.apply_cached_batch(&mut student);
+        Ok(student)
     }
 
     pub fn keepalive(&self, student: &Student, token: &str) -> Result<(), String> {
@@ -654,6 +677,20 @@ impl School {
             return Ok((student.current_time.clone(), student.begin_time.clone()));
         }
         self.batch_clock()
+    }
+
+    pub fn apply_cached_batch(&self, student: &mut Student) {
+        if let Some(cached) = crate::store::cached_student()
+            && crate::store::batch_missing(student)
+            && !crate::store::batch_missing(&cached)
+        {
+            crate::store::keep_batch(student, &cached);
+        }
+        if crate::store::batch_missing(student)
+            && let Ok(batch) = probe_batch().map(|item| item.0)
+        {
+            fill_student_batch(student, &batch);
+        }
     }
 
     pub fn batch_clock(&self) -> Result<(String, String), String> {
@@ -2048,6 +2085,91 @@ pub fn session_expired(message: &str) -> bool {
     ]
     .iter()
     .any(|item| message.contains(item))
+}
+
+pub fn probe_server() -> Result<(BatchView, u128), String> {
+    let started = Instant::now();
+    let (batch, _) = probe_batch()?;
+    Ok((batch, started.elapsed().as_millis()))
+}
+
+fn probe_batch() -> Result<(BatchView, String), String> {
+    let client = PROBE.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    });
+    let url = format!("{BASE}/sys/xsxkapp/elective/batch.do?timestamp={}", now_ms());
+    let text = client
+        .get(url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.text())
+        .map_err(|err| format!("检查选课服务器失败: {err}"))?;
+    if server_waiting(&text) {
+        return Err("选课服务器未开放, 请同学耐心等待".to_string());
+    }
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| "选课服务器响应不是批次数据".to_string())?;
+    if value["code"].as_str() != Some("1") {
+        return Err(value["msg"]
+            .as_str()
+            .unwrap_or("查询选课批次失败")
+            .to_string());
+    }
+    let Some(batch) = first_batch(&value) else {
+        return Err("选课服务器没有返回当前轮次".to_string());
+    };
+    let view = BatchView {
+        name: text_value(batch, "name"),
+        type_code: first_text(batch, &["typeCode", "xklclx"]),
+        type_name: text_value(batch, "typeName"),
+        begin_time: first_text(batch, &["beginTime", "startTime"]),
+        end_time: first_text(batch, &["endTime"]),
+        current_time: first_text(batch, &["currentTime", "nowTime", "sysTime"]),
+        can_select: scalar(batch, "canSelect") == "1" || scalar(batch, "canSelectCurrent") == "1",
+    };
+    if view.name.trim().is_empty() && view.type_name.trim().is_empty() {
+        return Err("选课服务器没有返回当前轮次".to_string());
+    }
+    if server_waiting(&view.name) || server_waiting(&view.type_name) {
+        return Err("选课服务器未开放, 请同学耐心等待".to_string());
+    }
+    Ok((view, text))
+}
+
+pub fn server_waiting(text: &str) -> bool {
+    text.contains("耐心等待") || text.contains("请同学耐心") || text.contains("系统维护")
+}
+
+fn fill_student_batch(student: &mut Student, batch: &BatchView) {
+    if student.batch_name.trim().is_empty() {
+        student.batch_name = batch.name.clone();
+    }
+    if student.type_code.trim().is_empty() {
+        student.type_code = batch.type_code.clone();
+    }
+    if student.type_name.trim().is_empty() {
+        student.type_name = batch.type_name.clone();
+    }
+    if student.begin_time.trim().is_empty() {
+        student.begin_time = batch.begin_time.clone();
+    }
+    if student.end_time.trim().is_empty() {
+        student.end_time = batch.end_time.clone();
+    }
+    if student.current_time.trim().is_empty() {
+        student.current_time = batch.current_time.clone();
+    }
+    if !student.can_select {
+        student.can_select = batch.can_select;
+    }
+}
+
+fn text_value(value: &Value, key: &str) -> String {
+    text(value, key)
 }
 
 fn first_batch(value: &Value) -> Option<&Value> {

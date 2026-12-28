@@ -4,10 +4,12 @@ use std::thread;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, prelude::*};
 use nnu_lesson_helper::auth::ocr;
 use nnu_lesson_helper::backend;
+use nnu_lesson_helper::health;
 use nnu_lesson_helper::ipc::{self, DaemonRequest, DaemonResponse};
 use nnu_lesson_helper::log;
 use nnu_lesson_helper::paths;
 use nnu_lesson_helper::rush;
+use nnu_lesson_helper::store;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -24,6 +26,8 @@ fn main() {
         std::process::exit(1);
     }
     log::write("OCR 已就绪");
+    store::purge_rush_jobs();
+    health::start();
     thread::spawn(|| rush::run_loop(false));
     let result = serve();
     stop_ocr();
@@ -85,7 +89,10 @@ fn handle_conn(mut stream: Stream) {
         }
     };
     let stop = matches!(request, DaemonRequest::Shutdown);
-    if !matches!(request, DaemonRequest::Ping | DaemonRequest::ListJobs) {
+    if !matches!(
+        request,
+        DaemonRequest::Ping | DaemonRequest::Health | DaemonRequest::ListJobs
+    ) {
         log::write(&request_note(&request));
     }
     let response = backend::handle(request);
@@ -105,6 +112,7 @@ fn handle_conn(mut stream: Stream) {
 fn request_note(request: &DaemonRequest) -> String {
     match request {
         DaemonRequest::Ping => "Ping".to_string(),
+        DaemonRequest::Health => "服务器状态".to_string(),
         DaemonRequest::Resume => "恢复登录".to_string(),
         DaemonRequest::Login { username, .. } => format!("登录 {username}"),
         DaemonRequest::Logout => "退出登录".to_string(),

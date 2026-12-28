@@ -2,10 +2,12 @@ use std::sync::Mutex;
 
 use crate::api::{School, Session};
 use crate::auth;
+use crate::health;
 use crate::ipc::{DaemonRequest, DaemonResponse, Snapshot};
 use crate::phase;
 use crate::rush;
 use crate::store::{self, JobKind};
+use crate::sync;
 use crate::watch;
 
 static LIVE: Mutex<Option<(School, Session)>> = Mutex::new(None);
@@ -13,9 +15,17 @@ static LIVE: Mutex<Option<(School, Session)>> = Mutex::new(None);
 pub fn handle(request: DaemonRequest) -> DaemonResponse {
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(),
+        DaemonRequest::Health => {
+            let mut response = DaemonResponse::ok();
+            response.health = Some(health::current());
+            response
+        }
         DaemonRequest::Resume => match resume_live() {
             Ok(snapshot) => snapshot_ok(snapshot),
-            Err(err) => DaemonResponse::err(err),
+            Err(err) => match cached_snapshot() {
+                Ok(snapshot) => snapshot_ok(snapshot),
+                Err(_) => DaemonResponse::err(err),
+            },
         },
         DaemonRequest::Login {
             username,
@@ -32,58 +42,17 @@ pub fn handle(request: DaemonRequest) -> DaemonResponse {
         }
         DaemonRequest::Snapshot => match current_snapshot() {
             Ok(snapshot) => snapshot_ok(snapshot),
-            Err(err) => DaemonResponse::err(err),
+            Err(err) => match cached_snapshot() {
+                Ok(snapshot) => snapshot_ok(snapshot),
+                Err(_) => DaemonResponse::err(err),
+            },
         },
-        DaemonRequest::Courses { query } => with_live(|school, session| {
-            school
-                .courses(&session.student, &session.token, &query)
-                .map(|courses| {
-                    let mut response = DaemonResponse::ok();
-                    response.courses = Some(courses);
-                    response
-                })
-        }),
-        DaemonRequest::Selected => with_live(|school, session| {
-            phase::selected(school, &session.student, &session.token).map(|selected| {
-                let mut response = DaemonResponse::ok();
-                response.selected = Some(selected);
-                response
-            })
-        }),
-        DaemonRequest::Timetable => with_live(|school, session| {
-            school
-                .timetable(&session.student, &session.token)
-                .map(|timetable| {
-                    let mut response = DaemonResponse::ok();
-                    response.timetable = Some(timetable);
-                    response
-                })
-        }),
-        DaemonRequest::Unarranged => with_live(|school, session| {
-            school
-                .unarranged(&session.student, &session.token)
-                .map(|timetable| {
-                    let mut response = DaemonResponse::ok();
-                    response.timetable = Some(timetable);
-                    response
-                })
-        }),
-        DaemonRequest::Unsuccessful => with_live(|school, session| {
-            school
-                .unsuccessful(&session.student, &session.token)
-                .map(|unsuccessful| {
-                    let mut response = DaemonResponse::ok();
-                    response.unsuccessful = Some(unsuccessful);
-                    response
-                })
-        }),
-        DaemonRequest::Cascade { kind } => with_live(|school, session| {
-            school.cascade(&session.token, kind).map(|cascade| {
-                let mut response = DaemonResponse::ok();
-                response.cascade = Some(cascade);
-                response
-            })
-        }),
+        DaemonRequest::Courses { query } => courses_or_cache(query),
+        DaemonRequest::Selected => selected_or_cache(),
+        DaemonRequest::Timetable => timetable_or_cache(),
+        DaemonRequest::Unarranged => unarranged_or_cache(),
+        DaemonRequest::Unsuccessful => unsuccessful_or_cache(),
+        DaemonRequest::Cascade { kind } => cascade_or_cache(kind),
         DaemonRequest::TestClasses {
             kind,
             teaching_class_id,
@@ -110,31 +79,42 @@ pub fn handle(request: DaemonRequest) -> DaemonResponse {
             teaching_class_id,
             volunteer,
             test_teaching_class_id,
-        } => with_live(|school, session| {
-            phase::choose(
-                school,
-                &session.student,
-                &session.token,
-                kind,
-                &teaching_class_id,
-                &volunteer,
-                test_teaching_class_id.as_deref(),
-            )
-            .map(|message| {
-                let mut response = DaemonResponse::ok();
-                response.message = Some(message);
-                response
-            })
-        }),
-        DaemonRequest::Drop { teaching_class_id } => with_live(|school, session| {
-            phase::drop_course(school, &session.student, &session.token, &teaching_class_id).map(
-                |message| {
-                    let mut response = DaemonResponse::ok();
-                    response.message = Some(message);
-                    response
-                },
-            )
-        }),
+        } => {
+            if !health::online() {
+                DaemonResponse::err("服务器离线, 不能选课")
+            } else {
+                with_live(|school, session| {
+                    phase::choose(
+                        school,
+                        &session.student,
+                        &session.token,
+                        kind,
+                        &teaching_class_id,
+                        &volunteer,
+                        test_teaching_class_id.as_deref(),
+                    )
+                    .map(|message| {
+                        let mut response = DaemonResponse::ok();
+                        response.message = Some(message);
+                        response
+                    })
+                })
+            }
+        }
+        DaemonRequest::Drop { teaching_class_id } => {
+            if !health::online() {
+                DaemonResponse::err("服务器离线, 不能退课")
+            } else {
+                with_live(|school, session| {
+                    phase::drop_course(school, &session.student, &session.token, &teaching_class_id)
+                        .map(|message| {
+                            let mut response = DaemonResponse::ok();
+                            response.message = Some(message);
+                            response
+                        })
+                })
+            }
+        }
         DaemonRequest::ListJobs => {
             let mut response = DaemonResponse::ok();
             response.jobs = Some(store::list_jobs());
@@ -223,6 +203,9 @@ fn with_live(
 fn resume_live() -> Result<Snapshot, String> {
     let (school, session) = auth::resume()?;
     store_live(school, session)?;
+    if let Some((school, session)) = live_pair() {
+        sync::sync_if_due(&school, &session);
+    }
     current_snapshot()
 }
 
@@ -243,6 +226,9 @@ fn login_live(
         &session,
     )?;
     store_live(school, session)?;
+    if let Some((school, session)) = live_pair() {
+        sync::sync_if_due(&school, &session);
+    }
     current_snapshot()
 }
 
@@ -273,12 +259,123 @@ fn store_live(school: School, session: Session) -> Result<(), String> {
 }
 
 fn current_snapshot() -> Result<Snapshot, String> {
+    if !health::online() {
+        return cached_snapshot();
+    }
     let (school, session) = ensure_live()?;
-    let selected = phase::selected(&school, &session.student, &session.token).unwrap_or_default();
+    store::put_student(&session.student);
+    let selected = phase::selected(&school, &session.student, &session.token)
+        .unwrap_or_else(|_| store::cached_selected());
+    store::put_selected(&selected);
     let online = school.online_users().unwrap_or_else(|_| "--".to_string());
     Ok(Snapshot {
         student: session.student,
         selected,
         online,
     })
+}
+
+fn cached_snapshot() -> Result<Snapshot, String> {
+    let student = store::cached_student().ok_or_else(|| "还没有缓存学籍".to_string())?;
+    Ok(Snapshot {
+        student,
+        selected: store::cached_selected(),
+        online: "--".to_string(),
+    })
+}
+
+fn courses_or_cache(query: crate::api::CourseQuery) -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(courses) = school.courses(&session.student, &session.token, &query)
+    {
+        store::merge_catalog(query.kind, &courses.courses);
+        store::put_student(&session.student);
+        let mut response = DaemonResponse::ok();
+        response.courses = Some(courses);
+        return response;
+    }
+    let mut response = DaemonResponse::ok();
+    response.courses = Some(store::query_catalog(&query));
+    response
+}
+
+fn selected_or_cache() -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(selected) = phase::selected(&school, &session.student, &session.token)
+    {
+        store::put_selected(&selected);
+        let mut response = DaemonResponse::ok();
+        response.selected = Some(selected);
+        return response;
+    }
+    let mut response = DaemonResponse::ok();
+    response.selected = Some(store::cached_selected());
+    response
+}
+
+fn timetable_or_cache() -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(timetable) = school.timetable(&session.student, &session.token)
+    {
+        store::put_timetable(&timetable);
+        let mut response = DaemonResponse::ok();
+        response.timetable = Some(timetable);
+        return response;
+    }
+    let mut response = DaemonResponse::ok();
+    response.timetable = Some(store::cached_timetable());
+    response
+}
+
+fn unarranged_or_cache() -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(timetable) = school.unarranged(&session.student, &session.token)
+    {
+        store::put_unarranged(&timetable);
+        let mut response = DaemonResponse::ok();
+        response.timetable = Some(timetable);
+        return response;
+    }
+    let mut response = DaemonResponse::ok();
+    response.timetable = Some(store::cached_unarranged());
+    response
+}
+
+fn unsuccessful_or_cache() -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(unsuccessful) = school.unsuccessful(&session.student, &session.token)
+    {
+        store::put_unsuccessful(&unsuccessful);
+        let mut response = DaemonResponse::ok();
+        response.unsuccessful = Some(unsuccessful);
+        return response;
+    }
+    let mut response = DaemonResponse::ok();
+    response.unsuccessful = Some(store::cached_unsuccessful());
+    response
+}
+
+fn cascade_or_cache(kind: crate::api::CourseKind) -> DaemonResponse {
+    if health::online()
+        && let Ok((school, session)) = ensure_live()
+        && let Ok(cascade) = school.cascade(&session.token, kind)
+    {
+        store::put_cascade(kind, &cascade);
+        let mut response = DaemonResponse::ok();
+        response.cascade = Some(cascade);
+        return response;
+    }
+    match store::cached_cascade(kind) {
+        Some(cascade) => {
+            let mut response = DaemonResponse::ok();
+            response.cascade = Some(cascade);
+            response
+        }
+        None => DaemonResponse::err("还没有缓存筛选项"),
+    }
 }

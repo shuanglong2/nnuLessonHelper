@@ -9,6 +9,7 @@ use crate::api::{
     CascadeCatalog, CourseKind, CoursePage, CourseQuery, Student, TeachingClass, TimetableSlot,
     UnsuccessfulItem, VolunteerItem,
 };
+use crate::health::Health;
 use crate::kernel::{Plan, WatchSpec};
 use crate::paths;
 use crate::store::{Job, JobKind};
@@ -27,6 +28,7 @@ pub struct Snapshot {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
+    Health,
     Resume,
     Login {
         username: String,
@@ -89,6 +91,8 @@ pub struct DaemonResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub courses: Option<CoursePage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<Vec<VolunteerItem>>,
@@ -118,6 +122,7 @@ impl DaemonResponse {
             ok: true,
             error: None,
             snapshot: None,
+            health: None,
             courses: None,
             selected: None,
             timetable: None,
@@ -226,6 +231,12 @@ pub fn call_daemon(request: &DaemonRequest) -> Result<DaemonResponse, String> {
 
 pub fn ping_daemon() -> Result<(), String> {
     call_daemon_retry(&DaemonRequest::Ping, 1).map(|_| ())
+}
+
+pub fn health_daemon() -> Result<crate::health::Health, String> {
+    call_daemon_retry(&DaemonRequest::Health, 1)?
+        .health
+        .ok_or_else(|| "Daemon 没有返回服务器状态".to_string())
 }
 
 pub fn shutdown_daemon() -> Result<(), String> {
