@@ -64,24 +64,29 @@ jobs:
         working-directory: Src
         run: cargo fmt --all -- --check
 
+      - name: lockfile
+        working-directory: Src
+        run: cargo generate-lockfile
+
       - name: clippy
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-        run: cargo clippy --release --locked --target x86_64-pc-windows-msvc --all-targets -- --no-deps
+        run: cargo clippy --release --target x86_64-pc-windows-msvc --all-targets -- --no-deps
 
       - name: release
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: stage
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item Src\target\x86_64-pc-windows-msvc\release\nnu-lesson-helper.exe dist\nnu-lesson-helper.exe
-          Copy-Item Src\target\x86_64-pc-windows-msvc\release\nnu-lesson-daemon.exe dist\nnu-lesson-daemon.exe
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\Helper.exe dist\Helper.exe
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\Daemon.exe dist\Daemon.exe
+          Copy-Item Src\Cargo.lock dist\Cargo.lock
           Get-ChildItem dist | Format-List Name, Length, LastWriteTime
 
       - uses: actions/upload-artifact@v7

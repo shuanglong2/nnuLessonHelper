@@ -1,7 +1,10 @@
 pub mod api;
 pub mod auth;
+pub mod backend;
 pub mod gui;
+pub mod ipc;
 pub mod kernel;
+pub mod link;
 pub mod paths;
 pub mod phase;
 pub mod rush;

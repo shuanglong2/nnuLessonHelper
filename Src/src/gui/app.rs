@@ -19,10 +19,12 @@ use gpui_kit::*;
 use super::theme;
 use crate::api::{
     CascadeCatalog, CascadeOption, Course, CourseKind, CoursePage, CourseQuery, MajorOption,
-    School, Session, TeachingClass, TimetableSlot, UnsuccessfulItem, VolunteerItem, course_matches,
+    Session, TeachingClass, TimetableSlot, UnsuccessfulItem, VolunteerItem, course_matches,
 };
-use crate::auth::{self, ocr};
+use crate::auth;
+use crate::ipc::Snapshot;
 use crate::kernel;
+use crate::link;
 use crate::paths;
 use crate::phase::{self, SelectPhase};
 use crate::rush;
@@ -102,7 +104,6 @@ pub(crate) struct AppView {
     auto_login: bool,
     boot_progress: f32,
     pending_size: Option<Size<Pixels>>,
-    pub(crate) school: Option<School>,
     pub(crate) session: Option<Session>,
     page: Page,
     nav: Nav,
@@ -132,10 +133,7 @@ enum Page {
 }
 
 struct LoggedInBoot {
-    school: School,
-    session: Session,
-    selected: Vec<VolunteerItem>,
-    online: String,
+    snapshot: Snapshot,
 }
 
 enum BootEvent {
@@ -273,7 +271,6 @@ impl AppView {
             auto_login: saved.auto_login,
             boot_progress: 0.0,
             pending_size: None,
-            school: None,
             session: None,
             page: Page::Boot,
             nav: Nav::Home,
@@ -323,40 +320,16 @@ impl AppView {
         cx.notify();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let progress = tx.clone();
-            if let Err(err) = ocr::warmup(|value, text| {
-                let _ = progress.send(BootEvent::Progress(12.0 + value * 0.5, text.to_string()));
-            }) {
+            let _ = tx.send(BootEvent::Progress(20.0, "正在启动 Daemon".to_string()));
+            if let Err(err) = rush::start_daemon() {
                 let _ = tx.send(BootEvent::Failed(err));
                 return;
             }
-            let _ = tx.send(BootEvent::Progress(68.0, "读取本地登录凭据".to_string()));
-            let saved = auth::store::load();
-            if saved.has_session() {
-                let _ = tx.send(BootEvent::Progress(
-                    78.0,
-                    "正在用已保存的会话登录".to_string(),
-                ));
-            } else if saved.has_password() {
-                let _ = tx.send(BootEvent::Progress(
-                    78.0,
-                    "正在用已保存的账号登录".to_string(),
-                ));
-            } else {
-                let _ = tx.send(BootEvent::Progress(90.0, "需要手动登录".to_string()));
-            }
-            match auth::resume() {
-                Ok((school, session)) => {
-                    let selected = phase::selected(&school, &session.student, &session.token)
-                        .unwrap_or_default();
-                    let online = school.online_users().unwrap_or_else(|_| "--".to_string());
+            let _ = tx.send(BootEvent::Progress(70.0, "正在恢复登录".to_string()));
+            match link::resume() {
+                Ok(snapshot) => {
                     let _ = tx.send(BootEvent::Progress(100.0, "登录成功".to_string()));
-                    let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot {
-                        school,
-                        session,
-                        selected,
-                        online,
-                    })));
+                    let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
                 }
                 Err(err) => {
                     let _ = tx.send(BootEvent::NeedLogin(err));
@@ -380,13 +353,9 @@ impl AppView {
                             this.update(cx, |this, cx| {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
-                                this.accept_session(
-                                    boot.school,
-                                    boot.session,
-                                    boot.selected,
-                                    boot.online,
-                                    0,
-                                );
+                                this.accept_snapshot(boot.snapshot, 0);
+                                this.refresh_daemon_state();
+                                this.refresh_mission();
                                 cx.notify();
                             })
                             .ok();
@@ -403,6 +372,7 @@ impl AppView {
                                 };
                                 this.page = Page::Login;
                                 this.pending_size = Some(size(px(460.), px(520.)));
+                                this.refresh_daemon_state();
                                 cx.notify();
                             })
                             .ok();
@@ -421,20 +391,16 @@ impl AppView {
         .detach();
     }
 
-    fn accept_session(
-        &mut self,
-        school: School,
-        session: Session,
-        selected: Vec<VolunteerItem>,
-        online: String,
-        latency: u128,
-    ) {
+    fn accept_snapshot(&mut self, snapshot: Snapshot, latency: u128) {
+        let session = Session {
+            token: String::new(),
+            student: snapshot.student,
+        };
         let phase = SelectPhase::of(&session.student);
         self.status = format!("已登录 {}  {}", session.student.batch_name, phase.label()).into();
-        self.school = Some(school);
         self.session = Some(session);
-        self.selected = selected;
-        self.online_users = online;
+        self.selected = snapshot.selected;
+        self.online_users = snapshot.online;
         self.latency_ms = Some(latency);
         self.nav = Nav::Home;
         self.page = Page::Shell;
@@ -461,33 +427,23 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let school = auth::connect()?;
-                    let session = auth::login(&school, username.trim(), &password)?;
-                    auth::store::persist_login(
+                    rush::start_daemon()?;
+                    let snapshot = link::login(
                         username.trim(),
                         &password,
                         remember_password,
                         auto_login,
-                        &school,
-                        &session,
                     )?;
-                    let selected = phase::selected(&school, &session.student, &session.token)
-                        .unwrap_or_default();
-                    let online = school.online_users().unwrap_or_else(|_| "--".to_string());
-                    Ok::<_, String>((
-                        school,
-                        session,
-                        selected,
-                        online,
-                        started.elapsed().as_millis(),
-                    ))
+                    Ok::<_, String>((snapshot, started.elapsed().as_millis()))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok((school, session, selected, online, latency)) => {
-                        this.accept_session(school, session, selected, online, latency);
+                    Ok((snapshot, latency)) => {
+                        this.accept_snapshot(snapshot, latency);
+                        this.refresh_daemon_state();
+                        this.refresh_mission();
                     }
                     Err(err) => this.status = err.into(),
                 }
@@ -532,18 +488,21 @@ impl AppView {
                 self.load_timetable(cx);
             }
             Nav::Rush | Nav::Watch => {
+                self.refresh_daemon_state();
                 self.refresh_mission();
                 self.reload_selected(cx);
                 self.load_timetable(cx);
+            }
+            Nav::Home | Nav::Settings => {
+                self.refresh_daemon_state();
+                self.refresh_mission();
+                cx.notify();
             }
             _ => cx.notify(),
         }
     }
 
     fn reload_courses(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
-            return;
-        };
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -583,12 +542,11 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let mut courses = school.courses(&session.student, &session.token, &query)?;
+                    let mut courses = link::courses(query.clone())?;
                     courses
                         .courses
                         .retain(|course| course_matches(course, &query));
-                    let selected = phase::selected(&school, &session.student, &session.token)
-                        .unwrap_or_default();
+                    let selected = link::selected().unwrap_or_default();
                     store::put_json(&cache_key, &courses);
                     store::put_json(
                         &format!(
@@ -657,10 +615,7 @@ impl AppView {
         if loaded >= self.course_page.total as usize {
             return;
         }
-        let Some(school) = self.school.clone() else {
-            return;
-        };
-        let Some(session) = self.session.clone() else {
+        let Some(_session) = self.session.clone() else {
             return;
         };
         let mut query = self.query.clone();
@@ -670,7 +625,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let mut page = school.courses(&session.student, &session.token, &query)?;
+                    let mut page = link::courses(query.clone())?;
                     page.courses.retain(|course| course_matches(course, &query));
                     Ok::<_, String>(page)
                 })
@@ -739,9 +694,6 @@ impl AppView {
     }
 
     fn load_timetable(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
-            return;
-        };
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -758,12 +710,9 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let mut slots = school.timetable(&session.student, &session.token)?;
-                    let unarranged = school
-                        .unarranged(&session.student, &session.token)
-                        .unwrap_or_default();
-                    let selected = phase::selected(&school, &session.student, &session.token)
-                        .unwrap_or_default();
+                    let mut slots = link::timetable()?;
+                    let unarranged = link::unarranged().unwrap_or_default();
+                    let selected = link::selected().unwrap_or_default();
                     fill_slot_details(&mut slots, &selected);
                     store::put_json(&cache_key, &slots);
                     Ok::<_, String>((slots, unarranged, selected))
@@ -788,9 +737,6 @@ impl AppView {
     }
 
     fn reload_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
-            return;
-        };
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -802,9 +748,7 @@ impl AppView {
         }
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    phase::selected(&school, &session.student, &session.token)
-                })
+                .background_spawn(async move { link::selected() })
                 .await;
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
@@ -827,9 +771,6 @@ impl AppView {
     }
 
     fn load_unsuccessful(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
-            return;
-        };
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -842,9 +783,7 @@ impl AppView {
         }
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { school.unsuccessful(&session.student, &session.token) },
-                )
+                .background_spawn(async move { link::unsuccessful() })
                 .await;
             this.update(cx, |this, cx| {
                 if let Ok(items) = result {
@@ -870,12 +809,9 @@ impl AppView {
         let Some(action) = self.confirm.clone() else {
             return;
         };
-        let Some(school) = self.school.clone() else {
+        if self.session.is_none() {
             return;
-        };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+        }
         let kind = self.kind;
         if let ConfirmAction::Add { test_id, .. } = &action
             && self.phase() == SelectPhase::Direct
@@ -897,10 +833,7 @@ impl AppView {
                     match action {
                         ConfirmAction::Add {
                             class_id, test_id, ..
-                        } => phase::choose(
-                            &school,
-                            &session.student,
-                            &session.token,
+                        } => link::choose(
                             kind,
                             &class_id,
                             "1",
@@ -910,9 +843,7 @@ impl AppView {
                                 Some(test_id.as_str())
                             },
                         ),
-                        ConfirmAction::Delete { class_id, .. } => {
-                            phase::drop_course(&school, &session.student, &session.token, &class_id)
-                        }
+                        ConfirmAction::Delete { class_id, .. } => link::drop_course(&class_id),
                     }
                 })
                 .await;
@@ -931,10 +862,7 @@ impl AppView {
     }
 
     fn logout(&mut self, cx: &mut Context<Self>) {
-        if let (Some(school), Some(session)) = (self.school.clone(), self.session.clone()) {
-            let _ = school.logout(&session.token);
-        }
-        self.school = None;
+        let _ = link::logout();
         self.session = None;
         self.course_page.courses.clear();
         self.selected.clear();
@@ -1235,7 +1163,13 @@ impl AppView {
             .latency_ms
             .map(|value| format!("{value} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let queue = store::active_job_count().to_string();
+        let queue = self
+            .mission
+            .jobs
+            .iter()
+            .filter(|job| job.status.active())
+            .count()
+            .to_string();
         let paused = self
             .mission
             .jobs
@@ -1321,7 +1255,7 @@ impl AppView {
                             })
                             .child(
                                 div().text_color(rgb(HINT)).child(
-                                    "Daemon 不会随入队或启动任务自动打开, 只在这里启动和关闭",
+                                    "启动 Helper 时会拉起 Daemon 和 OCR. 这里可以关闭或重新启动",
                                 ),
                             ),
                     )
@@ -1338,6 +1272,7 @@ impl AppView {
                                             Ok(()) => this.status = "已请求启动 Daemon".into(),
                                             Err(err) => this.status = err.into(),
                                         }
+                                        this.refresh_daemon_state();
                                         this.refresh_mission();
                                         cx.notify();
                                     })),
@@ -1348,6 +1283,7 @@ impl AppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         rush::stop_daemon();
                                         this.status = "已请求关闭 Daemon".into();
+                                        this.refresh_daemon_state();
                                         this.refresh_mission();
                                         cx.notify();
                                     })),
@@ -1899,12 +1835,12 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child("GUI 负责管理和课程操作, Daemon 负责后台任务")
-                        .child(format!("凭据: {}", paths::cred_path().display()))
+                        .child("Helper 负责界面和规划, Daemon 负责登录、查询和执行")
+                        .child(format!("运行目录: {}", paths::exe_dir().display()))
                         .child(format!("缓存: {}", store::db_path().display()))
                         .child(store::note())
                         .child(kernel::note())
-                        .child(if rush::daemon_running() {
+                        .child(if self.mission.daemon_running {
                             "Daemon 正在运行"
                         } else {
                             "Daemon 未运行"
@@ -1922,6 +1858,7 @@ impl AppView {
                                                 Ok(()) => this.status = "已请求启动 Daemon".into(),
                                                 Err(err) => this.status = err.into(),
                                             }
+                                            this.refresh_daemon_state();
                                             cx.notify();
                                         })),
                                 )
@@ -1931,6 +1868,7 @@ impl AppView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             rush::stop_daemon();
                                             this.status = "已请求停止 Daemon".into();
+                                            this.refresh_daemon_state();
                                             cx.notify();
                                         })),
                                 ),
@@ -2054,16 +1992,13 @@ impl AppView {
         if ready || self.cascade_loading {
             return;
         }
-        let Some(school) = self.school.clone() else {
+        if self.session.is_none() {
             return;
-        };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+        }
         self.cascade_loading = true;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { school.cascade(&session.token, kind) })
+                .background_spawn(async move { link::cascade(kind) })
                 .await;
             this.update(cx, |this, cx| {
                 this.cascade_loading = false;
@@ -2512,12 +2447,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        let Some(school) = self.school.clone() else {
+        if self.session.is_none() {
             return;
-        };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+        }
         let kind = self.kind;
         self.busy = true;
         self.status = "正在读取实验班...".into();
@@ -2526,7 +2458,7 @@ impl AppView {
             let class_id_for_query = class_id.clone();
             let result = cx
                 .background_spawn(async move {
-                    school.test_classes(&session.student, &session.token, kind, &class_id_for_query)
+                    link::test_classes(kind, &class_id_for_query)
                 })
                 .await;
             this.update(cx, |this, cx| {

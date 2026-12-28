@@ -10,14 +10,11 @@ use gpui_kit::*;
 use super::app::{AppView, HINT, LINE, ORANGE, PURPLE, RED, TEXT};
 use super::clip::{kind_from_text, parse_class_clip};
 use super::when::TimePickView;
-use crate::api::{
-    CourseKind, CourseQuery, School, Session, TeachingClass, TimetableSlot, VolunteerItem,
-};
+use crate::api::{CourseKind, CourseQuery, Student, TeachingClass, TimetableSlot, VolunteerItem};
 use crate::kernel::{self, CourseNode, Plan, Topology, WatchSpec};
+use crate::link;
 use crate::phase::SelectPhase;
-use crate::rush;
 use crate::store::JobKind;
-use crate::watch;
 
 pub const NODE_W: f32 = 248.0;
 pub const NODE_H: f32 = 188.0;
@@ -57,8 +54,7 @@ struct ConnectDrag {
 pub struct SolveOpen {
     pub kind: JobKind,
     pub host: WeakEntity<AppView>,
-    pub school: Option<School>,
-    pub session: Option<Session>,
+    pub student: Option<Student>,
     pub selected: Vec<VolunteerItem>,
     pub timetable: Vec<TimetableSlot>,
 }
@@ -66,8 +62,7 @@ pub struct SolveOpen {
 pub struct SolveView {
     kind: JobKind,
     host: WeakEntity<AppView>,
-    school: Option<School>,
-    session: Option<Session>,
+    student: Option<Student>,
     selected: Vec<VolunteerItem>,
     timetable: Vec<TimetableSlot>,
     name: Entity<InputState>,
@@ -96,15 +91,14 @@ pub struct SolveView {
 impl SolveView {
     pub fn new(open: SolveOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let begin_time = open
-            .session
+            .student
             .as_ref()
-            .map(|session| session.student.begin_time.clone())
+            .map(|student| student.begin_time.clone())
             .unwrap_or_default();
         Self {
             kind: open.kind,
             host: open.host,
-            school: open.school,
-            session: open.session,
+            student: open.student,
             selected: open.selected,
             timetable: open.timetable,
             name: input(window, cx, "任务名称"),
@@ -1315,66 +1309,54 @@ impl SolveView {
         }
         let check_capacity = self.kind == JobKind::Rush
             && self
-                .session
+                .student
                 .as_ref()
-                .is_some_and(|session| SelectPhase::of(&session.student) == SelectPhase::Direct);
-        if let (Some(school), Some(session)) = (self.school.clone(), self.session.clone()) {
-            let ids: Vec<String> = plan
-                .target
-                .iter()
-                .filter(|id| {
-                    !plan
-                        .topology
-                        .nodes
-                        .iter()
-                        .any(|node| node.teaching_class_id == **id && node.selected)
-                })
-                .cloned()
-                .collect();
-            let mut plan = plan;
-            if let Err(err) = kernel::bind_plan_kinds(&mut plan) {
-                self.status = err.into();
-                cx.notify();
-                return;
-            }
-            if !check_capacity {
-                self.finish_enqueue(plan, window, cx);
-                return;
-            }
-            let fallback = plan.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                let prepared = cx
-                    .background_spawn(async move {
-                        if check_capacity {
-                            for id in ids {
-                                if !school.class_free(&session.student, &session.token, &id)? {
-                                    return Ok::<_, String>((plan, Some(id)));
-                                }
-                            }
-                        }
-                        Ok((plan, None))
-                    })
-                    .await;
-                this.update_in(cx, |this, window, cx| match prepared {
-                    Ok((_, Some(id))) => {
-                        this.status = format!("{id} 当前已满, 抢课不能选入").into();
-                        cx.notify();
-                    }
-                    Ok((plan, None)) => this.finish_enqueue(plan, window, cx),
-                    Err(_) => this.finish_enqueue(fallback, window, cx),
-                })
-                .ok();
+                .is_some_and(|student| SelectPhase::of(student) == SelectPhase::Direct);
+        let ids: Vec<String> = plan
+            .target
+            .iter()
+            .filter(|id| {
+                !plan
+                    .topology
+                    .nodes
+                    .iter()
+                    .any(|node| node.teaching_class_id == **id && node.selected)
             })
-            .detach();
-            return;
-        }
+            .cloned()
+            .collect();
         let mut plan = plan;
         if let Err(err) = kernel::bind_plan_kinds(&mut plan) {
             self.status = err.into();
             cx.notify();
             return;
         }
-        self.finish_enqueue(plan, window, cx);
+        if !check_capacity || self.student.is_none() {
+            self.finish_enqueue(plan, window, cx);
+            return;
+        }
+        let fallback = plan.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let prepared = cx
+                .background_spawn(async move {
+                    for id in ids {
+                        if !link::class_free(&id)? {
+                            return Ok::<_, String>((plan, Some(id)));
+                        }
+                    }
+                    Ok((plan, None))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match prepared {
+                Ok((_, Some(id))) => {
+                    this.status = format!("{id} 当前已满, 抢课不能选入").into();
+                    cx.notify();
+                }
+                Ok((plan, None)) => this.finish_enqueue(plan, window, cx),
+                Err(_) => this.finish_enqueue(fallback, window, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn finish_enqueue(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
@@ -1386,39 +1368,33 @@ impl SolveView {
                 return;
             }
         };
-        match self.kind {
-            JobKind::Rush => {
-                rush::enqueue(plan, open_at);
+        let watch = (self.kind == JobKind::Watch).then_some(WatchSpec {
+            require_capacity: self.watch_capacity,
+            require_conflict: self.watch_conflict,
+            interval_ms: 2000,
+        });
+        match link::enqueue(self.kind, plan, watch, open_at) {
+            Ok(_) => {
+                if let Some(host) = self.host.upgrade() {
+                    host.update(cx, |this, cx| {
+                        this.refresh_mission();
+                        this.status = "求解任务已入队, 请在列队中启动".into();
+                        cx.notify();
+                    });
+                }
+                window.remove_window();
             }
-            JobKind::Watch => {
-                watch::enqueue(
-                    plan,
-                    WatchSpec {
-                        require_capacity: self.watch_capacity,
-                        require_conflict: self.watch_conflict,
-                        interval_ms: 2000,
-                    },
-                    open_at,
-                );
-            }
-        }
-        if let Some(host) = self.host.upgrade() {
-            host.update(cx, |this, cx| {
-                this.refresh_mission();
-                this.status = "求解任务已入队, 请在列队中启动".into();
+            Err(err) => {
+                self.status = err.into();
                 cx.notify();
-            });
+            }
         }
-        window.remove_window();
     }
 
     fn search_courses(&mut self, cx: &mut Context<Self>) {
-        let Some(school) = self.school.clone() else {
+        if self.student.is_none() {
             return;
-        };
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+        }
         let query = CourseQuery {
             kind: CourseKind::School,
             keyword: self.search.read(cx).value().to_string(),
@@ -1431,9 +1407,7 @@ impl SolveView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    school.courses(&session.student, &session.token, &query)
-                })
+                .background_spawn(async move { link::courses(query) })
                 .await;
             this.update(cx, |this, cx| {
                 match result {

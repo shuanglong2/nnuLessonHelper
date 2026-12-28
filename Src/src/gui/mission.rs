@@ -8,11 +8,12 @@ use gpui_kit::*;
 use super::app::{AppView, HINT, LINE, TEXT};
 use super::graph::{SolveOpen, SolveView};
 use super::quick::QuickView;
+use crate::link;
 use crate::rush;
 use crate::store::{self, Job, JobKind, JobStatus};
 
 pub struct MissionUi {
-    pub jobs: Vec<store::Job>,
+    pub jobs: Vec<Job>,
     pub daemon_running: bool,
     pub expanded: Vec<String>,
 }
@@ -20,8 +21,8 @@ pub struct MissionUi {
 impl MissionUi {
     pub fn new(_window: &mut Window, _cx: &mut Context<AppView>) -> Self {
         Self {
-            jobs: store::list_jobs(),
-            daemon_running: rush::daemon_running(),
+            jobs: Vec::new(),
+            daemon_running: false,
             expanded: Vec::new(),
         }
     }
@@ -30,6 +31,9 @@ impl MissionUi {
 impl AppView {
     pub(crate) fn refresh_mission(&mut self) {
         self.mission.jobs = store::list_jobs();
+    }
+
+    pub(crate) fn refresh_daemon_state(&mut self) {
         self.mission.daemon_running = rush::daemon_running();
     }
 
@@ -52,7 +56,12 @@ impl AppView {
         }
         for job in jobs {
             let expanded = self.mission.expanded.iter().any(|id| id == &job.id);
-            list = list.child(Self::job_card(job, expanded, cx));
+            list = list.child(Self::job_card(
+                job,
+                expanded,
+                self.mission.daemon_running,
+                cx,
+            ));
         }
 
         div()
@@ -123,13 +132,17 @@ impl AppView {
             .child(div().text_color(rgb(HINT)).child(self.status.clone()))
     }
 
-    fn job_card(job: Job, expanded: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn job_card(
+        job: Job,
+        expanded: bool,
+        daemon_running: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let id = job.id.clone();
         let pause_id = id.clone();
         let start_id = id.clone();
         let delete_id = id.clone();
         let expand_id = id.clone();
-        let daemon_running = rush::daemon_running();
         let mut steps = div().flex().flex_col().gap_1();
         let step_limit = if expanded {
             job.plan.steps.len()
@@ -213,8 +226,9 @@ impl AppView {
                             .label("启动")
                             .disabled(!job.status.can_start())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if store::start_job(&start_id) {
-                                    this.status = if rush::daemon_running() {
+                                if link::start_job(&start_id) {
+                                    this.refresh_daemon_state();
+                                    this.status = if this.mission.daemon_running {
                                         "任务已启动".into()
                                     } else {
                                         "任务已启动, 请到主页启动 Daemon".into()
@@ -231,7 +245,7 @@ impl AppView {
                             .label("暂停")
                             .disabled(!job.status.can_pause())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if store::pause_job(&pause_id) {
+                                if link::pause_job(&pause_id) {
                                     this.status = "任务已暂停".into();
                                 } else {
                                     this.status = "当前状态不能暂停".into();
@@ -246,7 +260,7 @@ impl AppView {
                             .label("删除")
                             .disabled(!job.status.can_delete())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if store::delete_job(&delete_id) {
+                                if link::delete_job(&delete_id) {
                                     this.mission.expanded.retain(|item| item != &delete_id);
                                     this.status = "任务已删除".into();
                                 } else {
@@ -278,20 +292,18 @@ impl AppView {
 
     fn open_quick_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
         let host = cx.entity().downgrade();
-        let school = self.school.clone();
-        let session = self.session.clone();
+        let student = self.session.as_ref().map(|session| session.student.clone());
         let title = format!("{}  快速任务", kind.label());
         let options = task_window_options(title, 640., 620., &mut *cx);
         gpui_kit::open_window(options, &mut *cx, move |window, cx| {
-            cx.new(|cx| QuickView::new(kind, host, school, session, window, cx))
+            cx.new(|cx| QuickView::new(kind, host, student, window, cx))
         })
         .detach();
     }
 
     fn open_solve_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
         let host = cx.entity().downgrade();
-        let school = self.school.clone();
-        let session = self.session.clone();
+        let student = self.session.as_ref().map(|session| session.student.clone());
         let selected = self.selected.clone();
         let timetable = self.timetable.clone();
         let title = format!("{}  求解任务", kind.label());
@@ -302,8 +314,7 @@ impl AppView {
                     SolveOpen {
                         kind,
                         host,
-                        school,
-                        session,
+                        student,
                         selected,
                         timetable,
                     },

@@ -1,16 +1,16 @@
 use std::collections::HashMap;
-use std::fs;
-use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{self, School, Session};
-use crate::auth;
+use crate::backend;
+use crate::ipc;
 use crate::kernel::{self, Plan, WatchSpec};
 use crate::paths;
 use crate::store::{self, Job, JobKind, JobStatus};
+
+static STOP: AtomicBool = AtomicBool::new(false);
 
 const KEEPALIVE_MS: i64 = 30_000;
 const PREPARE_AHEAD_MS: i64 = 60_000;
@@ -239,17 +239,13 @@ fn tick(
     }
 }
 
+pub fn request_stop() {
+    STOP.store(true, Ordering::Relaxed);
+}
+
 pub fn run_loop(once: bool) {
-    let _ = fs::remove_file(paths::daemon_stop_path());
+    STOP.store(false, Ordering::Relaxed);
     recover_interrupted();
-    let stop_beat = Arc::new(AtomicBool::new(false));
-    let beat_flag = stop_beat.clone();
-    let beat = thread::spawn(move || {
-        while !beat_flag.load(Ordering::Relaxed) {
-            write_alive();
-            thread::sleep(Duration::from_secs(2));
-        }
-    });
     let mut live: Option<(School, Session)> = None;
     let mut watch_clock = HashMap::new();
     let mut clock = SchoolClock::new();
@@ -257,10 +253,7 @@ pub fn run_loop(once: bool) {
     let mut aligned_open: Option<i64> = None;
     let mut aligned_edge = false;
     loop {
-        write_alive();
-        if paths::daemon_stop_path().is_file() {
-            let _ = fs::remove_file(paths::daemon_stop_path());
-            let _ = fs::remove_file(paths::daemon_alive_path());
+        if STOP.load(Ordering::Relaxed) {
             break;
         }
         match refresh_live(&mut live) {
@@ -343,45 +336,47 @@ pub fn run_loop(once: bool) {
         }
         thread::sleep(loop_wait(&clock, live.as_ref().map(|(_, session)| session)));
     }
-    stop_beat.store(true, Ordering::Relaxed);
-    let _ = beat.join();
 }
 
 pub fn daemon_running() -> bool {
-    let Ok(text) = fs::read_to_string(paths::daemon_alive_path()) else {
-        return false;
-    };
-    let Ok(stamp) = text.trim().parse::<i64>() else {
-        return false;
-    };
-    store::now_secs().saturating_sub(stamp) <= 15
+    ipc::ping_daemon().is_ok()
 }
 
 pub fn start_daemon() -> Result<(), String> {
     if daemon_running() {
         return Ok(());
     }
+    let ocr = paths::ocr_exe();
+    if !ocr.is_file() {
+        return Err(format!("找不到 {}", ocr.display()));
+    }
     let exe = paths::daemon_exe();
     if !exe.is_file() {
         return Err(format!("找不到 {}", exe.display()));
     }
-    let _ = fs::remove_file(paths::daemon_stop_path());
-    Command::new(&exe)
-        .spawn()
-        .map_err(|err| format!("启动 Daemon 失败: {err}"))?;
-    Ok(())
+    paths::spawn(&exe, &[])?;
+    for _ in 0..250 {
+        if daemon_running() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err("Daemon 管道没有就绪".to_string())
 }
 
 pub fn stop_daemon() {
-    let _ = fs::write(paths::daemon_stop_path(), b"stop");
+    crate::link::shutdown();
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {
+    if let Some(pair) = backend::live_pair() {
+        *live = Some(pair);
+        return Ok(());
+    }
     if live.is_some() {
         return Ok(());
     }
-    *live = Some(auth::resume()?);
-    Ok(())
+    Err("请登录".to_string())
 }
 
 fn resolve_open_ms(job: &Job, session: &Session) -> Option<i64> {
@@ -493,10 +488,6 @@ fn watch_retry(message: &str) -> bool {
         ]
         .iter()
         .any(|item| message.contains(item))
-}
-
-fn write_alive() {
-    let _ = fs::write(paths::daemon_alive_path(), store::now_secs().to_string());
 }
 
 fn now_millis() -> u128 {

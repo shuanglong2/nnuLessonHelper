@@ -1,6 +1,6 @@
 # nnuLessonHelper
 
-NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和课程操作, Daemon 负责后台任务.
+NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划, Daemon 负责登录、查询和执行, OCR 负责验证码识别.
 
 ## 目录
 
@@ -12,10 +12,15 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和课程操�
 
 ## 程序
 
-- `nnu-lesson-helper.exe`: 图形界面
-- `nnu-lesson-daemon.exe`: 后台进程
+- `Helper.exe`: 图形界面
+- `Daemon.exe`: 登录、查询、选课、退课、抢课和监视
+- `OCR.exe`: 独立验证码识别, 由 Daemon 拉起
 
-课程页选课在 GUI 里直接提交. 抢课和监视进入列队管理. 快速任务和求解任务在独立窗口里完成, 确认后才入队. 新任务默认暂停, 在列队卡片上单独启动、暂停、删除. Daemon 不会自动运行, 只在主页启动和关闭. 执行中的任务要等本轮结束.
+运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR.
+
+三者用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开.
+
+课程页查询、已选、课表、落选、选课和退课都由 Daemon 执行, Helper 只显示结果. 抢课和监视进入列队管理. 快速任务和求解任务在独立窗口里完成, 确认后才入队. 新任务默认暂停, 在列队卡片上单独启动、暂停、删除. 执行中的任务要等本轮结束.
 
 选课分两个阶段, 程序按轮次 `typeCode` 适配. `02` 是正选 / 补选, 进入 `grablessons.do`.
 
@@ -37,16 +42,24 @@ Src/src/
   phase/     预选与正选适配
   store/     本地缓存和任务列队
   kernel/    求解, 执行, Failover, Rollback
+  ipc/       Helper、Daemon、OCR 的管道协议
+  backend/   Daemon 处理 Helper 请求
+  link/      Helper 调用 Daemon
   rush/      抢课列队和 Daemon 调度
   watch/     监视余量与冲突后交给 Kernel
   gui/       左树右页界面, 抢课和监视进入列队, 快速和求解用独立窗口
-  bin/       GUI 与 Daemon 入口
+  bin/       Helper 与 Daemon 入口
 ```
 
 ## 编译
 
-本地不编译. 推送到 `main` 后由 GitHub Actions 在 `windows-latest` 上用固定的 Rust 1.101.0 MSVC 编译 win x64 release, 产物下载到 `Publish`. 依赖和已编译 crate 走 Actions Cache, 工具链升级前不会整库重编.
+本地不编译. `OCR.exe` 来自独立仓库, 编译一次后放在 `Publish` 即可. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-latest` 上用固定的 Rust 1.101.0 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件, 保留已有 `OCR.exe`. 依赖和已编译 crate 走 Actions Cache, 工具链升级前不会整库重编.
 
-## MCP
+## OCR 管道
 
-验证码识别使用 [ddddocr](https://github.com/86maid/ddddocr). 项目 MCP 配置在 `.cursor/mcp.json`. 首次调用时会把对应平台的预编译二进制放到 `Res/ddddocr` (不纳入 git), 并在 `127.0.0.1:8000` 拉起服务.
+`OCR.exe --pipe <name>`
+
+- `{"op":"ping"}`
+- `{"op":"recognize","image":"<base64>","charset":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`
+
+默认识别数字和大写字母.

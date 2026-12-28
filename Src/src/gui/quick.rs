@@ -9,18 +9,16 @@ use super::app::{AppView, BG, HINT, LINE, TEXT};
 use super::clip::{kind_from_text, parse_class_clip};
 use super::graph::sanitize_id;
 use super::when::TimePickView;
-use crate::api::{CourseKind, School, Session};
+use crate::api::{CourseKind, Student};
 use crate::kernel::{self, QuickClass, WatchSpec};
+use crate::link;
 use crate::phase::SelectPhase;
-use crate::rush;
 use crate::store::JobKind;
-use crate::watch;
 
 pub struct QuickView {
     kind: JobKind,
     host: WeakEntity<AppView>,
-    school: Option<School>,
-    session: Option<Session>,
+    student: Option<Student>,
     drop_on: bool,
     add_on: bool,
     drop_id: Entity<InputState>,
@@ -40,20 +38,18 @@ impl QuickView {
     pub fn new(
         kind: JobKind,
         host: WeakEntity<AppView>,
-        school: Option<School>,
-        session: Option<Session>,
+        student: Option<Student>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let begin_time = session
+        let begin_time = student
             .as_ref()
-            .map(|session| session.student.begin_time.clone())
+            .map(|student| student.begin_time.clone())
             .unwrap_or_default();
         Self {
             kind,
             host,
-            school,
-            session,
+            student,
             drop_on: false,
             add_on: true,
             drop_id: input(window, cx, "退课教学班编号"),
@@ -145,18 +141,14 @@ impl QuickView {
         let need_capacity = self.kind == JobKind::Rush
             && self.add_on
             && self
-                .session
+                .student
                 .as_ref()
-                .is_some_and(|session| SelectPhase::of(&session.student) == SelectPhase::Direct);
+                .is_some_and(|student| SelectPhase::of(student) == SelectPhase::Direct);
         if need_capacity {
-            let Some(school) = self.school.clone() else {
+            if self.student.is_none() {
                 self.finish_enqueue(plan, watch, open_at, window, cx);
                 return;
-            };
-            let Some(session) = self.session.clone() else {
-                self.finish_enqueue(plan, watch, open_at, window, cx);
-                return;
-            };
+            }
             self.busy = true;
             self.status = "正在检查余量...".into();
             cx.notify();
@@ -164,9 +156,7 @@ impl QuickView {
                 let add_id = add_id.clone();
                 let check_id = add_id.clone();
                 let free = cx
-                    .background_spawn(async move {
-                        school.class_free(&session.student, &session.token, &check_id)
-                    })
+                    .background_spawn(async move { link::class_free(&check_id) })
                     .await;
                 this.update_in(cx, |this, window, cx| {
                     this.busy = false;
@@ -282,22 +272,22 @@ impl QuickView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.kind {
-            JobKind::Rush => {
-                rush::enqueue(plan, open_at);
+        match link::enqueue(self.kind, plan, watch, open_at) {
+            Ok(_) => {
+                if let Some(host) = self.host.upgrade() {
+                    host.update(cx, |this, cx| {
+                        this.refresh_mission();
+                        this.status = "快速任务已入队, 请在列队中启动".into();
+                        cx.notify();
+                    });
+                }
+                window.remove_window();
             }
-            JobKind::Watch => {
-                watch::enqueue(plan, watch.unwrap_or_default(), open_at);
-            }
-        }
-        if let Some(host) = self.host.upgrade() {
-            host.update(cx, |this, cx| {
-                this.refresh_mission();
-                this.status = "快速任务已入队, 请在列队中启动".into();
+            Err(err) => {
+                self.status = err.into();
                 cx.notify();
-            });
+            }
         }
-        window.remove_window();
     }
 }
 

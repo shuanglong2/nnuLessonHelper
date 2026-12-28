@@ -1,0 +1,260 @@
+use std::sync::Mutex;
+
+use crate::api::{School, Session};
+use crate::auth;
+use crate::ipc::{DaemonRequest, DaemonResponse, Snapshot};
+use crate::phase;
+use crate::rush;
+use crate::store::{self, JobKind};
+use crate::watch;
+
+static LIVE: Mutex<Option<(School, Session)>> = Mutex::new(None);
+
+pub fn handle(request: DaemonRequest) -> DaemonResponse {
+    match request {
+        DaemonRequest::Ping => DaemonResponse::ok(),
+        DaemonRequest::Resume => match resume_live() {
+            Ok(snapshot) => snapshot_ok(snapshot),
+            Err(err) => DaemonResponse::err(err),
+        },
+        DaemonRequest::Login {
+            username,
+            password,
+            remember_password,
+            auto_login,
+        } => match login_live(&username, &password, remember_password, auto_login) {
+            Ok(snapshot) => snapshot_ok(snapshot),
+            Err(err) => DaemonResponse::err(err),
+        },
+        DaemonRequest::Logout => {
+            logout_live();
+            DaemonResponse::ok()
+        }
+        DaemonRequest::Snapshot => match current_snapshot() {
+            Ok(snapshot) => snapshot_ok(snapshot),
+            Err(err) => DaemonResponse::err(err),
+        },
+        DaemonRequest::Courses { query } => with_live(|school, session| {
+            school
+                .courses(&session.student, &session.token, &query)
+                .map(|courses| {
+                    let mut response = DaemonResponse::ok();
+                    response.courses = Some(courses);
+                    response
+                })
+        }),
+        DaemonRequest::Selected => with_live(|school, session| {
+            phase::selected(school, &session.student, &session.token).map(|selected| {
+                let mut response = DaemonResponse::ok();
+                response.selected = Some(selected);
+                response
+            })
+        }),
+        DaemonRequest::Timetable => with_live(|school, session| {
+            school
+                .timetable(&session.student, &session.token)
+                .map(|timetable| {
+                    let mut response = DaemonResponse::ok();
+                    response.timetable = Some(timetable);
+                    response
+                })
+        }),
+        DaemonRequest::Unarranged => with_live(|school, session| {
+            school
+                .unarranged(&session.student, &session.token)
+                .map(|timetable| {
+                    let mut response = DaemonResponse::ok();
+                    response.timetable = Some(timetable);
+                    response
+                })
+        }),
+        DaemonRequest::Unsuccessful => with_live(|school, session| {
+            school
+                .unsuccessful(&session.student, &session.token)
+                .map(|unsuccessful| {
+                    let mut response = DaemonResponse::ok();
+                    response.unsuccessful = Some(unsuccessful);
+                    response
+                })
+        }),
+        DaemonRequest::Cascade { kind } => with_live(|school, session| {
+            school.cascade(&session.token, kind).map(|cascade| {
+                let mut response = DaemonResponse::ok();
+                response.cascade = Some(cascade);
+                response
+            })
+        }),
+        DaemonRequest::TestClasses {
+            kind,
+            teaching_class_id,
+        } => with_live(|school, session| {
+            school
+                .test_classes(&session.student, &session.token, kind, &teaching_class_id)
+                .map(|classes| {
+                    let mut response = DaemonResponse::ok();
+                    response.classes = Some(classes);
+                    response
+                })
+        }),
+        DaemonRequest::ClassFree { teaching_class_id } => with_live(|school, session| {
+            school
+                .class_free(&session.student, &session.token, &teaching_class_id)
+                .map(|free| {
+                    let mut response = DaemonResponse::ok();
+                    response.free = Some(free);
+                    response
+                })
+        }),
+        DaemonRequest::Choose {
+            kind,
+            teaching_class_id,
+            volunteer,
+            test_teaching_class_id,
+        } => with_live(|school, session| {
+            phase::choose(
+                school,
+                &session.student,
+                &session.token,
+                kind,
+                &teaching_class_id,
+                &volunteer,
+                test_teaching_class_id.as_deref(),
+            )
+            .map(|message| {
+                let mut response = DaemonResponse::ok();
+                response.message = Some(message);
+                response
+            })
+        }),
+        DaemonRequest::Drop { teaching_class_id } => with_live(|school, session| {
+            phase::drop_course(school, &session.student, &session.token, &teaching_class_id).map(
+                |message| {
+                    let mut response = DaemonResponse::ok();
+                    response.message = Some(message);
+                    response
+                },
+            )
+        }),
+        DaemonRequest::ListJobs => {
+            let mut response = DaemonResponse::ok();
+            response.jobs = Some(store::list_jobs());
+            response
+        }
+        DaemonRequest::Enqueue {
+            kind,
+            plan,
+            watch,
+            open_at,
+        } => {
+            let job = match kind {
+                JobKind::Rush => rush::enqueue(plan, open_at),
+                JobKind::Watch => watch::enqueue(plan, watch.unwrap_or_default(), open_at),
+            };
+            let mut response = DaemonResponse::ok();
+            response.job = Some(job);
+            response
+        }
+        DaemonRequest::StartJob { id } => done(store::start_job(&id)),
+        DaemonRequest::PauseJob { id } => done(store::pause_job(&id)),
+        DaemonRequest::DeleteJob { id } => done(store::delete_job(&id)),
+        DaemonRequest::Shutdown => {
+            rush::request_stop();
+            DaemonResponse::ok()
+        }
+    }
+}
+
+pub fn live_pair() -> Option<(School, Session)> {
+    LIVE.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn snapshot_ok(snapshot: Snapshot) -> DaemonResponse {
+    let mut response = DaemonResponse::ok();
+    response.snapshot = Some(snapshot);
+    response
+}
+
+fn done(flag: bool) -> DaemonResponse {
+    let mut response = DaemonResponse::ok();
+    response.done = Some(flag);
+    if !flag {
+        response.ok = false;
+        response.error = Some("当前状态不能执行该操作".to_string());
+    }
+    response
+}
+
+fn with_live(
+    op: impl FnOnce(&School, &Session) -> Result<DaemonResponse, String>,
+) -> DaemonResponse {
+    match ensure_live() {
+        Ok((school, session)) => match op(&school, &session) {
+            Ok(response) => response,
+            Err(err) => DaemonResponse::err(err),
+        },
+        Err(err) => DaemonResponse::err(err),
+    }
+}
+
+fn resume_live() -> Result<Snapshot, String> {
+    let (school, session) = auth::resume()?;
+    store_live(school, session)?;
+    current_snapshot()
+}
+
+fn login_live(
+    username: &str,
+    password: &str,
+    remember_password: bool,
+    auto_login: bool,
+) -> Result<Snapshot, String> {
+    let school = auth::connect()?;
+    let session = auth::login(&school, username.trim(), password)?;
+    auth::store::persist_login(
+        username.trim(),
+        password,
+        remember_password,
+        auto_login,
+        &school,
+        &session,
+    )?;
+    store_live(school, session)?;
+    current_snapshot()
+}
+
+fn logout_live() {
+    if let Some((school, session)) = live_pair() {
+        let _ = school.logout(&session.token);
+    }
+    if let Ok(mut guard) = LIVE.lock() {
+        *guard = None;
+    }
+}
+
+fn ensure_live() -> Result<(School, Session), String> {
+    if let Some(pair) = live_pair() {
+        return Ok(pair);
+    }
+    let (school, session) = auth::resume()?;
+    store_live(school.clone(), session.clone())?;
+    Ok((school, session))
+}
+
+fn store_live(school: School, session: Session) -> Result<(), String> {
+    let mut guard = LIVE
+        .lock()
+        .map_err(|_| "Daemon 登录状态锁失败".to_string())?;
+    *guard = Some((school, session));
+    Ok(())
+}
+
+fn current_snapshot() -> Result<Snapshot, String> {
+    let (school, session) = ensure_live()?;
+    let selected = phase::selected(&school, &session.student, &session.token).unwrap_or_default();
+    let online = school.online_users().unwrap_or_else(|_| "--".to_string());
+    Ok(Snapshot {
+        student: session.student,
+        selected,
+        online,
+    })
+}

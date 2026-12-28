@@ -76,13 +76,13 @@ pub struct School {
     jar: CookieJar,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub token: String,
     pub student: Student,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Student {
     pub name: String,
     pub number: String,
@@ -245,13 +245,13 @@ pub struct CourseQuery {
     pub department: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CascadeOption {
     pub code: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MajorOption {
     pub grade: String,
     pub college: String,
@@ -259,7 +259,7 @@ pub struct MajorOption {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CascadeCatalog {
     pub grades: Vec<CascadeOption>,
     pub colleges: Vec<CascadeOption>,
