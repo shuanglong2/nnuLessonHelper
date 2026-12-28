@@ -2,11 +2,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::model::{ExecReport, Plan, PlanStep, Role, StepOp};
-use crate::api::{School, Session};
+use crate::api::{self, School, Session};
 use crate::phase::{self, SelectPhase};
 
-const TRANSIENT_LIMIT: Duration = Duration::from_secs(60);
-const RETRY_WAIT: Duration = Duration::from_millis(100);
+const TRANSIENT_LIMIT: Duration = Duration::from_secs(90);
+const RETRY_WAIT: Duration = Duration::from_millis(120);
 
 pub fn execute_rush(
     school: &School,
@@ -140,7 +140,7 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
     }
     let plan = &plan;
 
-    let mut held = match snapshot(school, session) {
+    let mut held = match snapshot_retry(school, session, pace) {
         Ok(ids) => ids,
         Err(err) => {
             return ExecReport {
@@ -207,13 +207,13 @@ pub fn check_ready(
     if !phase::batch_started(&session.student) {
         return Err("选课尚未开放".to_string());
     }
-    let held = snapshot(school, session)?;
+    let held = snapshot_retry(school, session, Pace::Normal)?;
     if SelectPhase::of(&session.student) == SelectPhase::Direct && require_capacity {
         for id in grab_ids(plan) {
             if held.iter().any(|item| item == &id) {
                 continue;
             }
-            if !school.class_free(&session.student, &session.token, &id)? {
+            if !class_free_retry(school, session, &id)? {
                 return Err(format!("{id} 当前已满"));
             }
         }
@@ -308,7 +308,14 @@ fn run_step(
                 recheck_before_delete(school, session, plan, &step.teaching_class_id)?;
             }
             kernel_drop(school, session, &step.teaching_class_id, pace)?;
-            *held = snapshot(school, session)?;
+            refresh_held(
+                school,
+                session,
+                held,
+                None,
+                Some(&step.teaching_class_id),
+                pace,
+            );
             log.push(step.note.clone());
             Ok(())
         }
@@ -318,7 +325,14 @@ fn run_step(
                 return Ok(());
             }
             add_class(school, session, plan, &step.teaching_class_id, pace)?;
-            *held = snapshot(school, session)?;
+            refresh_held(
+                school,
+                session,
+                held,
+                Some(&step.teaching_class_id),
+                None,
+                pace,
+            );
             log.push(step.note.clone());
             Ok(())
         }
@@ -343,9 +357,14 @@ fn try_failover(
         }
         log.push(format!("尝试 {}", alt.note));
         if add_class(school, session, plan, &alt.teaching_class_id, pace).is_ok() {
-            if let Ok(ids) = snapshot(school, session) {
-                *held = ids;
-            }
+            refresh_held(
+                school,
+                session,
+                held,
+                Some(&alt.teaching_class_id),
+                None,
+                pace,
+            );
             log.push(format!("{} 成功", alt.note));
             return match role_of(plan, &alt.teaching_class_id) {
                 Role::Grab => Failover::Grab,
@@ -377,7 +396,7 @@ fn rollback(
         .map(|node| node.teaching_class_id.clone())
         .collect();
     let mut ok = true;
-    let held = match snapshot(school, session) {
+    let held = match snapshot_retry(school, session, pace) {
         Ok(ids) => ids,
         Err(err) => {
             log.push(format!("回退前读取课表失败: {err}"));
@@ -400,7 +419,7 @@ fn rollback(
         }
     }
 
-    let mut now = snapshot(school, session).unwrap_or_default();
+    let mut now = snapshot_retry(school, session, pace).unwrap_or_else(|_| held.clone());
     for id in &original {
         if now.iter().any(|item| item == id) {
             continue;
@@ -497,8 +516,9 @@ fn recheck_before_delete(
         return Ok(());
     }
     for id in grabs {
-        if school.class_free(&session.student, &session.token, &id)? {
-            return Ok(());
+        match class_free_retry(school, session, &id) {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(_) => {}
         }
     }
     Err(format!("{dropping} 退课前待抢班已无空位"))
@@ -519,7 +539,9 @@ fn wait_free(
             }
             Ok(false) => return Err(format!("{teaching_class_id} 已满, 不能开始退课")),
             Err(err)
-                if retryable(&err) && !pace.expired() && started.elapsed() < TRANSIENT_LIMIT =>
+                if (api::retryable(&err) || api::inconclusive(&err))
+                    && !pace.expired()
+                    && started.elapsed() < TRANSIENT_LIMIT =>
             {
                 thread::sleep(pace.retry_wait());
             }
@@ -535,10 +557,7 @@ fn add_class(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<(), String> {
-    if snapshot(school, session)
-        .ok()
-        .is_some_and(|ids| ids.iter().any(|id| id == teaching_class_id))
-    {
+    if holds_now(school, session, teaching_class_id) {
         return Ok(());
     }
     let node = plan
@@ -550,18 +569,52 @@ fn add_class(
         Some(node) if node.kind_resolved && node.kind.can_add() => node.kind,
         _ => return Err(format!("{teaching_class_id} 缺少课程类型, 请粘贴或填写")),
     };
-    let test_id = match node {
-        Some(node) if node.has_test && node.test_teaching_class_id.is_empty() => {
-            school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)?
+    let preset_test = match node {
+        Some(node) if node.has_test && !node.test_teaching_class_id.is_empty() => {
+            Some(node.test_teaching_class_id.clone())
         }
-        Some(node) if node.has_test => Some(node.test_teaching_class_id.clone()),
         _ => None,
     };
+    let need_test = node.is_some_and(|node| node.has_test);
     let started = Instant::now();
+    let mut last_err = String::new();
     loop {
-        if pace.expired() {
-            return Err("超过开放时间 10 秒, 停止抢课".to_string());
+        if holds_now(school, session, teaching_class_id) {
+            return Ok(());
         }
+        if pace.expired() {
+            for _ in 0..6 {
+                if holds_now(school, session, teaching_class_id) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            return Err(if last_err.is_empty() {
+                "超过开放时间 10 秒, 停止抢课".to_string()
+            } else {
+                format!("超过开放时间 10 秒, 停止抢课: {last_err}")
+            });
+        }
+        let test_id = if let Some(id) = preset_test.clone() {
+            Some(id)
+        } else if need_test {
+            match school.pick_test_class(
+                &session.student,
+                &session.token,
+                kind,
+                teaching_class_id,
+            ) {
+                Ok(id) => id,
+                Err(err) if keep_trying(&err, pace, started) => {
+                    last_err = err;
+                    thread::sleep(pace.retry_wait());
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
         let result = if pace.rush() {
             school.rush_add(
                 &session.student,
@@ -581,15 +634,21 @@ fn add_class(
         };
         match result {
             Ok(_) => return Ok(()),
-            Err(err) if already_held(&err) => return Ok(()),
-            Err(err) if pace.rush() && rush_fatal(&err) => return Err(err),
-            Err(_) if pace.rush() && !pace.expired() => {
-                thread::sleep(pace.retry_wait());
+            Err(err) if api::already_held(&err) => return Ok(()),
+            Err(err) => {
+                if holds_now(school, session, teaching_class_id) {
+                    return Ok(());
+                }
+                if api::fatal(&err) {
+                    return Err(err);
+                }
+                last_err = err.clone();
+                if keep_trying(&err, pace, started) {
+                    thread::sleep(pace.retry_wait());
+                    continue;
+                }
+                return Err(err);
             }
-            Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
-                thread::sleep(pace.retry_wait());
-            }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -600,16 +659,27 @@ fn kernel_drop(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<String, String> {
-    if snapshot(school, session)
-        .ok()
-        .is_some_and(|ids| ids.iter().all(|id| id != teaching_class_id))
-    {
+    if dropped_now(school, session, teaching_class_id) {
         return Ok("已不在课表".to_string());
     }
     let started = Instant::now();
+    let mut last_err = String::new();
     loop {
+        if dropped_now(school, session, teaching_class_id) {
+            return Ok("已不在课表".to_string());
+        }
         if pace.expired() {
-            return Err("超过开放时间 10 秒, 停止抢课".to_string());
+            for _ in 0..6 {
+                if dropped_now(school, session, teaching_class_id) {
+                    return Ok("已不在课表".to_string());
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            return Err(if last_err.is_empty() {
+                "超过开放时间 10 秒, 停止抢课".to_string()
+            } else {
+                format!("超过开放时间 10 秒, 停止抢课: {last_err}")
+            });
         }
         let result = if pace.rush() {
             school.rush_drop(&session.student, &session.token, teaching_class_id)
@@ -623,21 +693,109 @@ fn kernel_drop(
         };
         match result {
             Ok(message) => return Ok(message),
-            Err(err) if already_dropped(&err) => return Ok("已不在课表".to_string()),
-            Err(err) if pace.rush() && rush_fatal(&err) => return Err(err),
-            Err(_) if pace.rush() && !pace.expired() => {
-                thread::sleep(pace.retry_wait());
+            Err(err) if api::already_dropped(&err) => return Ok("已不在课表".to_string()),
+            Err(err) => {
+                if dropped_now(school, session, teaching_class_id) {
+                    return Ok("已不在课表".to_string());
+                }
+                if api::fatal(&err) && !api::retryable(&err) {
+                    return Err(err);
+                }
+                last_err = err.clone();
+                if keep_trying(&err, pace, started) {
+                    thread::sleep(pace.retry_wait());
+                    continue;
+                }
+                return Err(err);
             }
-            Err(err) if retryable(&err) && started.elapsed() < TRANSIENT_LIMIT => {
-                thread::sleep(pace.retry_wait());
-            }
-            Err(err) => return Err(err),
         }
     }
 }
 
 fn snapshot(school: &School, session: &Session) -> Result<Vec<String>, String> {
     phase::held_ids(school, &session.student, &session.token)
+}
+
+fn snapshot_retry(school: &School, session: &Session, pace: Pace) -> Result<Vec<String>, String> {
+    let started = Instant::now();
+    let mut last = "读取当前课表失败".to_string();
+    loop {
+        match snapshot(school, session) {
+            Ok(ids) => return Ok(ids),
+            Err(err) => {
+                last = err;
+                if pace.expired() || started.elapsed() >= TRANSIENT_LIMIT {
+                    return Err(last);
+                }
+                thread::sleep(pace.retry_wait().max(Duration::from_millis(150)));
+            }
+        }
+    }
+}
+
+fn refresh_held(
+    school: &School,
+    session: &Session,
+    held: &mut Vec<String>,
+    added: Option<&str>,
+    dropped: Option<&str>,
+    pace: Pace,
+) {
+    if let Ok(ids) = snapshot_retry(school, session, pace) {
+        *held = ids;
+        return;
+    }
+    if let Some(id) = dropped {
+        held.retain(|item| item != id);
+    }
+    if let Some(id) = added
+        && !held.iter().any(|item| item == id)
+    {
+        held.push(id.to_string());
+    }
+}
+
+fn holds_now(school: &School, session: &Session, teaching_class_id: &str) -> bool {
+    school
+        .holds_class(&session.student, &session.token, teaching_class_id)
+        .unwrap_or(false)
+}
+
+fn dropped_now(school: &School, session: &Session, teaching_class_id: &str) -> bool {
+    school
+        .holds_class(&session.student, &session.token, teaching_class_id)
+        .map(|held| !held)
+        .unwrap_or(false)
+}
+
+fn class_free_retry(
+    school: &School,
+    session: &Session,
+    teaching_class_id: &str,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    loop {
+        match school.class_free(&session.student, &session.token, teaching_class_id) {
+            Ok(free) => return Ok(free),
+            Err(err)
+                if (api::retryable(&err) || api::inconclusive(&err))
+                    && started.elapsed() < TRANSIENT_LIMIT =>
+            {
+                thread::sleep(RETRY_WAIT);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn keep_trying(err: &str, pace: Pace, started: Instant) -> bool {
+    if api::fatal(err) {
+        return false;
+    }
+    if pace.rush() {
+        return !pace.expired();
+    }
+    started.elapsed() < TRANSIENT_LIMIT
 }
 
 fn grab_ids(plan: &Plan) -> Vec<String> {
@@ -683,67 +841,9 @@ fn conflicts(plan: &Plan, left: &str, right: &str) -> bool {
         .any(|(a, b)| (a == left && b == right) || (a == right && b == left))
 }
 
-fn rush_fatal(message: &str) -> bool {
-    [
-        "已满",
-        "人数已满",
-        "课容量",
-        "超过课容量",
-        "无名额",
-        "冲突",
-        "时间冲突",
-        "学分",
-        "门数",
-        "限选",
-    ]
-    .iter()
-    .any(|item| message.contains(item))
-}
-
 fn local_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn retryable(message: &str) -> bool {
-    [
-        "未开放",
-        "不在开放",
-        "请等待",
-        "处理中",
-        "还没有处理",
-        "超时",
-        "稍后",
-        "请稍",
-        "繁忙",
-        "提交选课失败",
-        "提交志愿失败",
-        "退选失败",
-        "查询处理进度失败",
-        "读取课容量失败",
-        "网络",
-        "连接",
-    ]
-    .iter()
-    .any(|item| message.contains(item))
-}
-
-fn already_held(message: &str) -> bool {
-    [
-        "已经存在选课结果",
-        "不能重复",
-        "已选该",
-        "已经选过",
-        "重复提交",
-    ]
-    .iter()
-    .any(|item| message.contains(item))
-}
-
-fn already_dropped(message: &str) -> bool {
-    ["找不到该教学班", "未选该", "没有该志愿", "没有选课结果"]
-        .iter()
-        .any(|item| message.contains(item))
 }

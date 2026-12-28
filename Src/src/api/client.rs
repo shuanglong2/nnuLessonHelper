@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, SET_COOKIE, USER_AGENT};
@@ -689,20 +689,23 @@ impl School {
             (phase == crate::phase::SelectPhase::Preselect).then_some("1"),
             test_teaching_class_id,
         );
-        let value = self
-            .send(
-                self.http
-                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-                    .timeout(std::time::Duration::from_secs(2))
-                    .header("token", token)
-                    .form(&[("addParam", add.to_string())]),
-            )
-            .and_then(|response| response.json::<Value>())
-            .map_err(|err| format!("提交选课失败: {err}"))?;
-        if value["code"].as_str() != Some("1") {
-            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
-        }
-        self.rush_poll(student, token, phase.choose_ok())
+        let value = self.submit_json(
+            self.http
+                .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                .timeout(Duration::from_secs(4))
+                .header("token", token)
+                .form(&[("addParam", add.to_string())]),
+            "提交选课失败",
+        )?;
+        self.settle_operate(
+            student,
+            token,
+            teaching_class_id,
+            true,
+            &value,
+            phase.choose_ok(),
+            true,
+        )
     }
 
     pub fn rush_drop(
@@ -725,43 +728,23 @@ impl School {
             "{BASE}/sys/xsxkapp/elective/deleteVolunteer.do?timestamp={}",
             now_ms()
         );
-        let value: Value = self
-            .send(
-                self.http
-                    .get(url)
-                    .timeout(std::time::Duration::from_secs(2))
-                    .header("token", token)
-                    .query(&[("deleteParam", delete.to_string())]),
-            )
-            .and_then(|response| response.json())
-            .map_err(|err| format!("退选失败: {err}"))?;
-        if value["code"].as_str() != Some("1") {
-            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
-        }
-        self.rush_poll(student, token, phase.drop_ok())
-    }
-
-    fn rush_poll(&self, student: &Student, token: &str, ok: &str) -> Result<String, String> {
-        for _ in 0..40 {
-            let status = self
-                .send(
-                    self.http
-                        .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
-                        .timeout(std::time::Duration::from_secs(2))
-                        .header("token", token)
-                        .form(&[("studentCode", student.number.as_str())]),
-                )
-                .and_then(|response| response.json::<Value>())
-                .map_err(|err| format!("查询处理进度失败: {err}"))?;
-            match status["code"].as_str() {
-                Some("1") => return Ok(ok.to_string()),
-                Some("-1") => {
-                    return Err(status["msg"].as_str().unwrap_or("操作失败").to_string());
-                }
-                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
-            }
-        }
-        Err("处理中".to_string())
+        let value = self.submit_json(
+            self.http
+                .get(url)
+                .timeout(Duration::from_secs(4))
+                .header("token", token)
+                .query(&[("deleteParam", delete.to_string())]),
+            "退选失败",
+        )?;
+        self.settle_operate(
+            student,
+            token,
+            teaching_class_id,
+            false,
+            &value,
+            phase.drop_ok(),
+            true,
+        )
     }
 
     fn enter_elective(&self, student: &Student, token: &str) -> Result<(), String> {
@@ -896,15 +879,19 @@ impl School {
             "{BASE}/sys/xsxkapp/elective/{endpoint}?timestamp={}",
             now_ms()
         );
-        let value: Value = self
-            .send(self.http.get(url).header("token", token).query(&[
-                ("studentCode", student.number.as_str()),
-                ("electiveBatchCode", student.batch_code.as_str()),
-            ]))
-            .and_then(|response| response.json())
-            .map_err(|err| format!("读取已选志愿失败: {err}"))?;
-        if value["code"].as_str() != Some("1") {
-            return Ok(Vec::new());
+        let value = self.submit_json(
+            self.http
+                .get(url)
+                .timeout(Duration::from_secs(6))
+                .header("token", token)
+                .query(&[
+                    ("studentCode", student.number.as_str()),
+                    ("electiveBatchCode", student.batch_code.as_str()),
+                ]),
+            "读取已选志愿失败",
+        )?;
+        if school_code(&value) != "1" {
+            return Err(school_msg(&value, "读取已选志愿失败"));
         }
         let rows = value["dataList"].as_array().cloned().unwrap_or_default();
         let mut items = Vec::new();
@@ -983,16 +970,14 @@ impl School {
             Some(volunteer),
             test_teaching_class_id,
         );
-        let value = self
-            .send(
-                self.http
-                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-                    .header("token", token)
-                    .form(&[("addParam", add.to_string())]),
-            )
-            .and_then(|response| response.json::<Value>())
-            .map_err(|err| format!("提交志愿失败: {err}"))?;
-        self.finish_operate(student, token, &value, ok)
+        let value = self.submit_json(
+            self.http
+                .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                .header("token", token)
+                .form(&[("addParam", add.to_string())]),
+            "提交志愿失败",
+        )?;
+        self.settle_operate(student, token, teaching_class_id, true, &value, ok, false)
     }
 
     pub fn add_course(
@@ -1012,16 +997,14 @@ impl School {
             None,
             test_teaching_class_id,
         );
-        let value = self
-            .send(
-                self.http
-                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-                    .header("token", token)
-                    .form(&[("addParam", add.to_string())]),
-            )
-            .and_then(|response| response.json::<Value>())
-            .map_err(|err| format!("提交选课失败: {err}"))?;
-        self.finish_operate(student, token, &value, ok)
+        let value = self.submit_json(
+            self.http
+                .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                .header("token", token)
+                .form(&[("addParam", add.to_string())]),
+            "提交选课失败",
+        )?;
+        self.settle_operate(student, token, teaching_class_id, true, &value, ok, false)
     }
 
     pub fn test_classes(
@@ -1106,47 +1089,22 @@ impl School {
             "{BASE}/sys/xsxkapp/elective/deleteVolunteer.do?timestamp={}",
             now_ms()
         );
-        let value: Value = self
-            .send(
-                self.http
-                    .get(url)
-                    .header("token", token)
-                    .query(&[("deleteParam", delete.to_string())]),
-            )
-            .and_then(|response| response.json())
-            .map_err(|err| format!("退选失败: {err}"))?;
-        self.finish_operate(student, token, &value, ok)
-    }
-
-    fn finish_operate(
-        &self,
-        student: &Student,
-        token: &str,
-        value: &Value,
-        ok: &str,
-    ) -> Result<String, String> {
-        if value["code"].as_str() != Some("1") {
-            return Err(value["msg"].as_str().unwrap_or("操作失败").to_string());
-        }
-        for _ in 0..10 {
-            let status = self
-                .send(
-                    self.http
-                        .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
-                        .header("token", token)
-                        .form(&[("studentCode", student.number.as_str())]),
-                )
-                .and_then(|response| response.json::<Value>())
-                .map_err(|err| format!("查询处理进度失败: {err}"))?;
-            match status["code"].as_str() {
-                Some("1") => return Ok(ok.to_string()),
-                Some("-1") => {
-                    return Err(status["msg"].as_str().unwrap_or("操作失败").to_string());
-                }
-                _ => std::thread::sleep(std::time::Duration::from_secs(1)),
-            }
-        }
-        Err("请求超时, 请稍后再试".to_string())
+        let value = self.submit_json(
+            self.http
+                .get(url)
+                .header("token", token)
+                .query(&[("deleteParam", delete.to_string())]),
+            "退选失败",
+        )?;
+        self.settle_operate(
+            student,
+            token,
+            teaching_class_id,
+            false,
+            &value,
+            ok,
+            false,
+        )
     }
 
     pub fn cascade(&self, token: &str, kind: CourseKind) -> Result<CascadeCatalog, String> {
@@ -1260,11 +1218,8 @@ impl School {
             now_ms()
         );
         let value = self.get_json(&url, Some(token))?;
-        if value["code"].as_str() != Some("1") {
-            return Err(value["msg"]
-                .as_str()
-                .unwrap_or("读取课容量失败")
-                .to_string());
+        if school_code(&value) != "1" {
+            return Err(school_msg(&value, "读取课容量失败"));
         }
         let data = if value["data"].is_object() {
             &value["data"]
@@ -1319,16 +1274,22 @@ impl School {
             (phase == crate::phase::SelectPhase::Preselect).then_some("1"),
             test_teaching_class_id,
         );
-        let value = self
-            .send(
-                self.http
-                    .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-                    .header("token", token)
-                    .form(&[("addParam", add.to_string())]),
-            )
-            .and_then(|response| response.json::<Value>())
-            .map_err(|err| format!("提交选课失败: {err}"))?;
-        self.finish_operate(student, token, &value, phase.choose_ok())
+        let value = self.submit_json(
+            self.http
+                .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
+                .header("token", token)
+                .form(&[("addParam", add.to_string())]),
+            "提交选课失败",
+        )?;
+        self.settle_operate(
+            student,
+            token,
+            teaching_class_id,
+            true,
+            &value,
+            phase.choose_ok(),
+            false,
+        )
     }
 
     pub fn online_users(&self) -> Result<String, String> {
@@ -1364,6 +1325,190 @@ impl School {
             .and_then(|response| response.json())
             .map_err(|err| format!("请求 {url} 失败: {err}"))
     }
+
+    fn submit_json(&self, request: RequestBuilder, fail: &str) -> Result<Value, String> {
+        let response = self.send(request).map_err(|err| format!("{fail}: {err}"))?;
+        let text = response.text().map_err(|err| format!("{fail}: {err}"))?;
+        serde_json::from_str::<Value>(&text).map_err(|_| {
+            if text.trim().is_empty() {
+                format!("{fail}: 空响应")
+            } else {
+                format!("{fail}: 响应不是 JSON")
+            }
+        })
+    }
+
+    pub fn holds_class(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+    ) -> Result<bool, String> {
+        let items = match SelectPhase::of(student) {
+            SelectPhase::Preselect => self.volunteers(student, token)?,
+            SelectPhase::Direct => self.course_results(student, token)?,
+        };
+        Ok(items
+            .iter()
+            .any(|item| !item.is_test && item.teaching_class_id == teaching_class_id))
+    }
+
+    fn settle_operate(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+        add: bool,
+        value: &Value,
+        ok: &str,
+        quick: bool,
+    ) -> Result<String, String> {
+        let code = school_code(value);
+        let msg = school_msg(value, "");
+        if code != "1" {
+            if add && crate::api::already_held(&msg) {
+                return Ok(ok.to_string());
+            }
+            if !add && crate::api::already_dropped(&msg) {
+                return Ok(ok.to_string());
+            }
+            if self.confirm_operate(student, token, teaching_class_id, add) {
+                return Ok(ok.to_string());
+            }
+            return Err(if msg.is_empty() {
+                "操作失败".to_string()
+            } else {
+                msg
+            });
+        }
+        self.wait_status(student, token, teaching_class_id, add, ok, quick)
+    }
+
+    fn wait_status(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+        add: bool,
+        ok: &str,
+        quick: bool,
+    ) -> Result<String, String> {
+        let budget = if quick {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(25)
+        };
+        let pause = if quick {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(200)
+        };
+        let started = Instant::now();
+        let mut polls = 0u32;
+        let mut last_fail = String::new();
+        while started.elapsed() < budget {
+            polls += 1;
+            match self.poll_status(student, token, quick) {
+                Ok(StatusPoll::Done) => return Ok(ok.to_string()),
+                Ok(StatusPoll::Failed(msg)) => {
+                    if add && crate::api::already_held(&msg) {
+                        return Ok(ok.to_string());
+                    }
+                    if !add && crate::api::already_dropped(&msg) {
+                        return Ok(ok.to_string());
+                    }
+                    if self.confirm_operate(student, token, teaching_class_id, add) {
+                        return Ok(ok.to_string());
+                    }
+                    if crate::api::fatal(&msg) {
+                        return Err(msg);
+                    }
+                    last_fail = msg;
+                }
+                Ok(StatusPoll::Pending) | Err(_) => {}
+            }
+            if polls.is_multiple_of(2)
+                && self.confirm_operate(student, token, teaching_class_id, add)
+            {
+                return Ok(ok.to_string());
+            }
+            std::thread::sleep(pause);
+        }
+        if self.confirm_operate(student, token, teaching_class_id, add) {
+            return Ok(ok.to_string());
+        }
+        if last_fail.is_empty() {
+            Err("处理中, 请稍后核对已选结果".to_string())
+        } else {
+            Err(last_fail)
+        }
+    }
+
+    fn poll_status(
+        &self,
+        student: &Student,
+        token: &str,
+        quick: bool,
+    ) -> Result<StatusPoll, String> {
+        let timeout = if quick {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(6)
+        };
+        let value = self.submit_json(
+            self.http
+                .post(format!("{BASE}/sys/xsxkapp/elective/studentstatus.do"))
+                .timeout(timeout)
+                .header("token", token)
+                .form(&[("studentCode", student.number.as_str())]),
+            "查询处理进度失败",
+        )?;
+        match school_code(&value).as_str() {
+            "1" => Ok(StatusPoll::Done),
+            "-1" => Ok(StatusPoll::Failed(school_msg(&value, "操作失败"))),
+            _ => Ok(StatusPoll::Pending),
+        }
+    }
+
+    fn confirm_operate(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+        add: bool,
+    ) -> bool {
+        match self.holds_class(student, token, teaching_class_id) {
+            Ok(held) if add => held,
+            Ok(held) => !held,
+            Err(_) => false,
+        }
+    }
+}
+
+enum StatusPoll {
+    Done,
+    Failed(String),
+    Pending,
+}
+
+fn school_code(value: &Value) -> String {
+    match value.get("code") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(true)) => "1".to_string(),
+        Some(Value::Bool(false)) => "0".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn school_msg(value: &Value, fallback: &str) -> String {
+    value
+        .get("msg")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
 }
 
 fn add_payload(

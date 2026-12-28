@@ -457,21 +457,19 @@ fn watch_retry(message: &str) -> bool {
     if message.contains("回退未完全成功") {
         return false;
     }
-    [
-        "已满",
-        "冲突",
-        "尚未开放",
-        "不可选",
-        "超时",
-        "请稍",
-        "稍后",
-        "处理中",
-        "未开放",
-        "读取当前课表失败",
-        "读取课容量失败",
-    ]
-    .iter()
-    .any(|item| message.contains(item))
+    crate::api::retryable(message)
+        || crate::api::inconclusive(message)
+        || [
+            "已满",
+            "冲突",
+            "尚未开放",
+            "不可选",
+            "读取当前课表失败",
+            "读取已选",
+            "请核对已选",
+        ]
+        .iter()
+        .any(|item| message.contains(item))
 }
 
 fn write_alive() {

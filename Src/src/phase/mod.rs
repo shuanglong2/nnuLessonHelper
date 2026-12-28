@@ -109,25 +109,45 @@ pub fn choose(
     test_teaching_class_id: Option<&str>,
 ) -> Result<String, String> {
     let phase = SelectPhase::of(student);
-    match phase {
-        SelectPhase::Preselect => school.add_volunteer(
-            student,
-            token,
-            kind,
-            teaching_class_id,
-            volunteer,
-            test_teaching_class_id,
-            phase.choose_ok(),
-        ),
-        SelectPhase::Direct => school.add_course(
-            student,
-            token,
-            kind,
-            teaching_class_id,
-            test_teaching_class_id,
-            phase.choose_ok(),
-        ),
-    }
+    retry_manual(|| {
+        if school
+            .holds_class(student, token, teaching_class_id)
+            .unwrap_or(false)
+        {
+            return Ok(phase.choose_ok().to_string());
+        }
+        let result = match phase {
+            SelectPhase::Preselect => school.add_volunteer(
+                student,
+                token,
+                kind,
+                teaching_class_id,
+                volunteer,
+                test_teaching_class_id,
+                phase.choose_ok(),
+            ),
+            SelectPhase::Direct => school.add_course(
+                student,
+                token,
+                kind,
+                teaching_class_id,
+                test_teaching_class_id,
+                phase.choose_ok(),
+            ),
+        };
+        match result {
+            Ok(message) => Ok(message),
+            Err(err) if api::already_held(&err) => Ok(phase.choose_ok().to_string()),
+            Err(_)
+                if school
+                    .holds_class(student, token, teaching_class_id)
+                    .unwrap_or(false) =>
+            {
+                Ok(phase.choose_ok().to_string())
+            }
+            Err(err) => Err(err),
+        }
+    })
 }
 
 pub fn drop_course(
@@ -137,7 +157,47 @@ pub fn drop_course(
     teaching_class_id: &str,
 ) -> Result<String, String> {
     let phase = SelectPhase::of(student);
-    school.delete_volunteer(student, token, teaching_class_id, phase.drop_ok())
+    retry_manual(|| {
+        if school
+            .holds_class(student, token, teaching_class_id)
+            .map(|held| !held)
+            .unwrap_or(false)
+        {
+            return Ok(phase.drop_ok().to_string());
+        }
+        match school.delete_volunteer(student, token, teaching_class_id, phase.drop_ok()) {
+            Ok(message) => Ok(message),
+            Err(err) if api::already_dropped(&err) => Ok(phase.drop_ok().to_string()),
+            Err(_)
+                if school
+                    .holds_class(student, token, teaching_class_id)
+                    .map(|held| !held)
+                    .unwrap_or(false) =>
+            {
+                Ok(phase.drop_ok().to_string())
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
+
+fn retry_manual(mut op: impl FnMut() -> Result<String, String>) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let mut last = "操作失败".to_string();
+    loop {
+        match op() {
+            Ok(message) => return Ok(message),
+            Err(err) if api::fatal(&err) || api::not_open(&err) => return Err(err),
+            Err(err) if api::retryable(&err) || api::inconclusive(&err) => {
+                last = err;
+                if started.elapsed() >= std::time::Duration::from_secs(90) {
+                    return Err(last);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub fn selected(
