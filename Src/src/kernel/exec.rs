@@ -140,7 +140,7 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
     }
     let plan = &plan;
 
-    let mut held = match snapshot_retry(school, session, pace) {
+    let mut held = match snapshot_start(school, session, plan, pace) {
         Ok(ids) => ids,
         Err(err) => {
             return ExecReport {
@@ -289,12 +289,12 @@ fn run_step(
             if !pace.rush() && SelectPhase::of(&session.student) == SelectPhase::Direct {
                 wait_free(school, session, &step.teaching_class_id, pace)?;
             }
-            if let Err(err) =
-                school.can_choose(&session.student, &session.token, &step.teaching_class_id)
+            if !pace.rush()
+                && let Err(err) =
+                    school.can_choose(&session.student, &session.token, &step.teaching_class_id)
+                && err.contains("冲突")
             {
-                if err.contains("冲突") {
-                    return Err(err);
-                }
+                return Err(err);
             }
             log.push(step.note.clone());
             Ok(())
@@ -557,7 +557,7 @@ fn add_class(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<(), String> {
-    if holds_now(school, session, teaching_class_id) {
+    if holds_now(school, session, teaching_class_id, pace) {
         return Ok(());
     }
     let node = plan
@@ -579,12 +579,12 @@ fn add_class(
     let started = Instant::now();
     let mut last_err = String::new();
     loop {
-        if holds_now(school, session, teaching_class_id) {
+        if !api::not_open(&last_err) && holds_now(school, session, teaching_class_id, pace) {
             return Ok(());
         }
         if pace.expired() {
             for _ in 0..6 {
-                if holds_now(school, session, teaching_class_id) {
+                if holds_now(school, session, teaching_class_id, pace) {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(150));
@@ -632,13 +632,22 @@ fn add_class(
             Ok(_) => return Ok(()),
             Err(err) if api::already_held(&err) => return Ok(()),
             Err(err) => {
-                if holds_now(school, session, teaching_class_id) {
+                if holds_now(school, session, teaching_class_id, pace) {
                     return Ok(());
                 }
                 if api::fatal(&err) {
                     return Err(err);
                 }
                 last_err = err.clone();
+                if api::processing(&err) {
+                    if wait_held(school, session, teaching_class_id, pace) {
+                        return Ok(());
+                    }
+                    if keep_trying(&err, pace, started) {
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if keep_trying(&err, pace, started) {
                     thread::sleep(pace.retry_wait());
                     continue;
@@ -655,18 +664,18 @@ fn kernel_drop(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<String, String> {
-    if dropped_now(school, session, teaching_class_id) {
+    if dropped_now(school, session, teaching_class_id, pace) {
         return Ok("已不在课表".to_string());
     }
     let started = Instant::now();
     let mut last_err = String::new();
     loop {
-        if dropped_now(school, session, teaching_class_id) {
+        if !api::not_open(&last_err) && dropped_now(school, session, teaching_class_id, pace) {
             return Ok("已不在课表".to_string());
         }
         if pace.expired() {
             for _ in 0..6 {
-                if dropped_now(school, session, teaching_class_id) {
+                if dropped_now(school, session, teaching_class_id, pace) {
                     return Ok("已不在课表".to_string());
                 }
                 thread::sleep(Duration::from_millis(150));
@@ -691,13 +700,22 @@ fn kernel_drop(
             Ok(message) => return Ok(message),
             Err(err) if api::already_dropped(&err) => return Ok("已不在课表".to_string()),
             Err(err) => {
-                if dropped_now(school, session, teaching_class_id) {
+                if dropped_now(school, session, teaching_class_id, pace) {
                     return Ok("已不在课表".to_string());
                 }
                 if api::fatal(&err) && !api::retryable(&err) {
                     return Err(err);
                 }
                 last_err = err.clone();
+                if api::processing(&err) {
+                    if wait_dropped(school, session, teaching_class_id, pace) {
+                        return Ok("已不在课表".to_string());
+                    }
+                    if keep_trying(&err, pace, started) {
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if keep_trying(&err, pace, started) {
                     thread::sleep(pace.retry_wait());
                     continue;
@@ -713,6 +731,33 @@ fn snapshot(school: &School, session: &Session) -> Result<Vec<String>, String> {
 }
 
 fn snapshot_retry(school: &School, session: &Session, pace: Pace) -> Result<Vec<String>, String> {
+    snapshot_retry_for(school, session, pace, snapshot_budget(pace))
+}
+
+fn snapshot_start(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    pace: Pace,
+) -> Result<Vec<String>, String> {
+    match snapshot_retry_for(school, session, pace, start_budget(pace)) {
+        Ok(ids) => Ok(ids),
+        Err(_)
+            if pace.rush()
+                && !plan.steps.iter().any(|step| step.op == StepOp::Delete) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn snapshot_retry_for(
+    school: &School,
+    session: &Session,
+    pace: Pace,
+    budget: Duration,
+) -> Result<Vec<String>, String> {
     let started = Instant::now();
     let mut last = "读取当前课表失败".to_string();
     loop {
@@ -720,12 +765,28 @@ fn snapshot_retry(school: &School, session: &Session, pace: Pace) -> Result<Vec<
             Ok(ids) => return Ok(ids),
             Err(err) => {
                 last = err;
-                if pace.expired() || started.elapsed() >= TRANSIENT_LIMIT {
+                if pace.expired() || started.elapsed() >= budget {
                     return Err(last);
                 }
-                thread::sleep(pace.retry_wait().max(Duration::from_millis(150)));
+                thread::sleep(pace.retry_wait().max(Duration::from_millis(80)));
             }
         }
+    }
+}
+
+fn snapshot_budget(pace: Pace) -> Duration {
+    if pace.rush() {
+        Duration::from_millis(800)
+    } else {
+        TRANSIENT_LIMIT
+    }
+}
+
+fn start_budget(pace: Pace) -> Duration {
+    if pace.rush() {
+        Duration::from_millis(1500)
+    } else {
+        TRANSIENT_LIMIT
     }
 }
 
@@ -737,7 +798,7 @@ fn refresh_held(
     dropped: Option<&str>,
     pace: Pace,
 ) {
-    if let Ok(ids) = snapshot_retry(school, session, pace) {
+    if let Ok(ids) = snapshot_retry_for(school, session, pace, snapshot_budget(pace)) {
         *held = ids;
         return;
     }
@@ -751,17 +812,67 @@ fn refresh_held(
     }
 }
 
-fn holds_now(school: &School, session: &Session, teaching_class_id: &str) -> bool {
+fn holds_now(school: &School, session: &Session, teaching_class_id: &str, pace: Pace) -> bool {
     school
-        .holds_class(&session.student, &session.token, teaching_class_id)
+        .holds_class_timeout(
+            &session.student,
+            &session.token,
+            teaching_class_id,
+            hold_timeout(pace),
+        )
         .unwrap_or(false)
 }
 
-fn dropped_now(school: &School, session: &Session, teaching_class_id: &str) -> bool {
+fn dropped_now(school: &School, session: &Session, teaching_class_id: &str, pace: Pace) -> bool {
     school
-        .holds_class(&session.student, &session.token, teaching_class_id)
+        .holds_class_timeout(
+            &session.student,
+            &session.token,
+            teaching_class_id,
+            hold_timeout(pace),
+        )
         .map(|held| !held)
         .unwrap_or(false)
+}
+
+fn hold_timeout(pace: Pace) -> Duration {
+    if pace.rush() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(6)
+    }
+}
+
+fn wait_held(school: &School, session: &Session, teaching_class_id: &str, pace: Pace) -> bool {
+    let started = Instant::now();
+    let budget = if pace.rush() {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_secs(8)
+    };
+    while started.elapsed() < budget && !pace.expired() {
+        if holds_now(school, session, teaching_class_id, pace) {
+            return true;
+        }
+        thread::sleep(pace.retry_wait());
+    }
+    holds_now(school, session, teaching_class_id, pace)
+}
+
+fn wait_dropped(school: &School, session: &Session, teaching_class_id: &str, pace: Pace) -> bool {
+    let started = Instant::now();
+    let budget = if pace.rush() {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_secs(8)
+    };
+    while started.elapsed() < budget && !pace.expired() {
+        if dropped_now(school, session, teaching_class_id, pace) {
+            return true;
+        }
+        thread::sleep(pace.retry_wait());
+    }
+    dropped_now(school, session, teaching_class_id, pace)
 }
 
 fn class_free_retry(

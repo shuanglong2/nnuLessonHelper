@@ -176,9 +176,8 @@ impl QuickView {
                             this.status = format!("{add_id} 当前已满, 不能选").into();
                             cx.notify();
                         }
-                        Err(err) => {
-                            this.status = err.into();
-                            cx.notify();
+                        Err(_) => {
+                            this.finish_enqueue(plan, watch, open_at, window, cx);
                         }
                     }
                 })

@@ -151,6 +151,10 @@ pub fn tick(
             }
         }
         let open_at_ms = resolve_open_ms(&job, session);
+        if job.kind == JobKind::Rush && !clock.ready {
+            mark_waiting(&mut job, "正在同步选课系统时间");
+            continue;
+        }
         if job.kind == JobKind::Watch {
             if let Some(open_at) = job.open_at {
                 if now_ms + 5_000 < open_at * 1000 {
@@ -224,6 +228,10 @@ pub fn tick(
         job.status = if report.ok {
             JobStatus::Succeeded
         } else if job.kind == JobKind::Watch && watch_retry(&report.message) {
+            JobStatus::Waiting
+        } else if job.kind == JobKind::Rush
+            && rush_retry(&report.message, clock, open_at_ms)
+        {
             JobStatus::Waiting
         } else {
             JobStatus::Failed
@@ -451,6 +459,23 @@ fn recover_interrupted() {
             store::put_job(&job);
         }
     }
+}
+
+fn rush_retry(message: &str, clock: &SchoolClock, open_at_ms: Option<i64>) -> bool {
+    if crate::api::fatal(message) || message.contains("超过开放时间") {
+        return false;
+    }
+    if message.contains("缺少课程") || message.contains("计划不可执行") {
+        return false;
+    }
+    let Some(open_at_ms) = open_at_ms else {
+        return crate::api::retryable(message) || crate::api::inconclusive(message);
+    };
+    clock.now_ms() <= open_at_ms + RUSH_TAIL_MS
+        && (crate::api::retryable(message)
+            || crate::api::inconclusive(message)
+            || message.contains("读取当前课表失败")
+            || message.contains("读取已选"))
 }
 
 fn watch_retry(message: &str) -> bool {

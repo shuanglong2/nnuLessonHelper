@@ -1283,24 +1283,6 @@ impl SolveView {
             cx.notify();
             return;
         }
-        if self.kind == JobKind::Rush {
-            if let Some(full) = self
-                .topology
-                .nodes
-                .iter()
-                .find(|node| node.full && node.target && !node.selected)
-            {
-                let err = format!("{} 当前已满, 抢课不能选入", full.teaching_class_id);
-                self.status = err.clone().into();
-                self.plan = Some(Plan::failed(
-                    self.topology.name.clone(),
-                    err,
-                    self.topology.clone(),
-                ));
-                cx.notify();
-                return;
-            }
-        }
         let plan = kernel::solve(&self.topology);
         self.status = if plan.success {
             format!("求解成功, {} 步", plan.steps.len()).into()
@@ -1349,6 +1331,7 @@ impl SolveView {
                 self.finish_enqueue(plan, window, cx);
                 return;
             }
+            let fallback = plan.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let prepared = cx
                     .background_spawn(async move {
@@ -1368,10 +1351,7 @@ impl SolveView {
                         cx.notify();
                     }
                     Ok((plan, None)) => this.finish_enqueue(plan, window, cx),
-                    Err(err) => {
-                        this.status = err.into();
-                        cx.notify();
-                    }
+                    Err(_) => this.finish_enqueue(fallback, window, cx),
                 })
                 .ok();
             })

@@ -612,7 +612,9 @@ impl School {
             strategy: batch
                 .map(|item| text(item, "tacticName"))
                 .unwrap_or_default(),
-            can_select: batch.and_then(|item| item["canSelect"].as_str()) == Some("1"),
+            can_select: batch
+                .map(|item| scalar(item, "canSelect"))
+                .is_some_and(|value| value == "1"),
             display_sport: display_on(batch, "displayTYKC"),
             display_minor: display_on(batch, "displayFX") || display_on(batch, "displayFXKC"),
             display_micro: display_on(batch, "displayWZYKC"),
@@ -692,7 +694,7 @@ impl School {
         let value = self.submit_json(
             self.http
                 .post(format!("{BASE}/sys/xsxkapp/elective/volunteer.do"))
-                .timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(3))
                 .header("token", token)
                 .form(&[("addParam", add.to_string())]),
             "提交选课失败",
@@ -731,7 +733,7 @@ impl School {
         let value = self.submit_json(
             self.http
                 .get(url)
-                .timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(3))
                 .header("token", token)
                 .query(&[("deleteParam", delete.to_string())]),
             "退选失败",
@@ -855,9 +857,18 @@ impl School {
     }
 
     pub fn volunteers(&self, student: &Student, token: &str) -> Result<Vec<VolunteerItem>, String> {
+        self.volunteers_with(student, token, Duration::from_secs(6))
+    }
+
+    fn volunteers_with(
+        &self,
+        student: &Student,
+        token: &str,
+        timeout: Duration,
+    ) -> Result<Vec<VolunteerItem>, String> {
         let mut items = Vec::new();
-        items.extend(self.volunteer_list("volunteerResult.do", student, token)?);
-        items.extend(self.volunteer_list("publicCourseResult.do", student, token)?);
+        items.extend(self.volunteer_list("volunteerResult.do", student, token, timeout)?);
+        items.extend(self.volunteer_list("publicCourseResult.do", student, token, timeout)?);
         Ok(items)
     }
 
@@ -866,7 +877,7 @@ impl School {
         student: &Student,
         token: &str,
     ) -> Result<Vec<VolunteerItem>, String> {
-        self.volunteer_list("courseResult.do", student, token)
+        self.volunteer_list("courseResult.do", student, token, Duration::from_secs(6))
     }
 
     fn volunteer_list(
@@ -874,6 +885,7 @@ impl School {
         endpoint: &str,
         student: &Student,
         token: &str,
+        timeout: Duration,
     ) -> Result<Vec<VolunteerItem>, String> {
         let url = format!(
             "{BASE}/sys/xsxkapp/elective/{endpoint}?timestamp={}",
@@ -882,7 +894,7 @@ impl School {
         let value = self.submit_json(
             self.http
                 .get(url)
-                .timeout(Duration::from_secs(6))
+                .timeout(timeout)
                 .header("token", token)
                 .query(&[
                     ("studentCode", student.number.as_str()),
@@ -1242,10 +1254,10 @@ impl School {
             now_ms()
         );
         let value = self.get_json(&url, Some(token))?;
-        if value["code"].as_str() == Some("1") {
+        if school_code(&value) == "1" {
             Ok(())
         } else {
-            Err(value["msg"].as_str().unwrap_or("当前不可选").to_string())
+            Err(school_msg(&value, "当前不可选"))
         }
     }
 
@@ -1336,13 +1348,30 @@ impl School {
         token: &str,
         teaching_class_id: &str,
     ) -> Result<bool, String> {
+        self.holds_class_timeout(
+            student,
+            token,
+            teaching_class_id,
+            Duration::from_secs(6),
+        )
+    }
+
+    pub fn holds_class_timeout(
+        &self,
+        student: &Student,
+        token: &str,
+        teaching_class_id: &str,
+        timeout: Duration,
+    ) -> Result<bool, String> {
         let items = match SelectPhase::of(student) {
-            SelectPhase::Preselect => self.volunteers(student, token)?,
-            SelectPhase::Direct => self.course_results(student, token)?,
+            SelectPhase::Preselect => self.volunteers_with(student, token, timeout)?,
+            SelectPhase::Direct => {
+                self.volunteer_list("courseResult.do", student, token, timeout)?
+            }
         };
-        Ok(items
-            .iter()
-            .any(|item| !item.is_test && item.teaching_class_id == teaching_class_id))
+        Ok(items.iter().any(|item| {
+            !item.is_test && item.teaching_class_id.eq_ignore_ascii_case(teaching_class_id)
+        }))
     }
 
     fn settle_operate(
@@ -1364,7 +1393,7 @@ impl School {
             if !add && crate::api::already_dropped(&msg) {
                 return Ok(ok.to_string());
             }
-            if self.confirm_operate(student, token, teaching_class_id, add) {
+            if self.confirm_operate(student, token, teaching_class_id, add, quick) {
                 return Ok(ok.to_string());
             }
             return Err(if msg.is_empty() {
@@ -1386,12 +1415,12 @@ impl School {
         quick: bool,
     ) -> Result<String, String> {
         let budget = if quick {
-            Duration::from_secs(5)
+            Duration::from_millis(1200)
         } else {
             Duration::from_secs(25)
         };
         let pause = if quick {
-            Duration::from_millis(80)
+            Duration::from_millis(60)
         } else {
             Duration::from_millis(200)
         };
@@ -1409,7 +1438,7 @@ impl School {
                     if !add && crate::api::already_dropped(&msg) {
                         return Ok(ok.to_string());
                     }
-                    if self.confirm_operate(student, token, teaching_class_id, add) {
+                    if self.confirm_operate(student, token, teaching_class_id, add, quick) {
                         return Ok(ok.to_string());
                     }
                     if crate::api::fatal(&msg) {
@@ -1419,14 +1448,18 @@ impl School {
                 }
                 Ok(StatusPoll::Pending) | Err(_) => {}
             }
-            if polls.is_multiple_of(2)
-                && self.confirm_operate(student, token, teaching_class_id, add)
+            let confirm_now = if quick {
+                polls == 4
+            } else {
+                polls.is_multiple_of(2)
+            };
+            if confirm_now && self.confirm_operate(student, token, teaching_class_id, add, quick)
             {
                 return Ok(ok.to_string());
             }
             std::thread::sleep(pause);
         }
-        if self.confirm_operate(student, token, teaching_class_id, add) {
+        if self.confirm_operate(student, token, teaching_class_id, add, quick) {
             return Ok(ok.to_string());
         }
         if last_fail.is_empty() {
@@ -1443,7 +1476,7 @@ impl School {
         quick: bool,
     ) -> Result<StatusPoll, String> {
         let timeout = if quick {
-            Duration::from_secs(3)
+            Duration::from_secs(2)
         } else {
             Duration::from_secs(6)
         };
@@ -1468,8 +1501,14 @@ impl School {
         token: &str,
         teaching_class_id: &str,
         add: bool,
+        quick: bool,
     ) -> bool {
-        match self.holds_class(student, token, teaching_class_id) {
+        let timeout = if quick {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(6)
+        };
+        match self.holds_class_timeout(student, token, teaching_class_id, timeout) {
             Ok(held) if add => held,
             Ok(held) => !held,
             Err(_) => false,
@@ -1744,8 +1783,8 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
                 capacity: number_text(item, "classCapacity"),
                 first_volunteer: number_text(item, "numberOfFirstVolunteer"),
                 campus: campus.clone(),
-                is_test: text(item, "isTest") == "1",
-                has_test: text(item, "hasTest") == "1",
+                is_test: scalar(item, "isTest") == "1",
+                has_test: scalar(item, "hasTest") == "1",
             })
             .collect();
     }
@@ -1764,8 +1803,8 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
         capacity: number_text(row, "classCapacity"),
         first_volunteer: number_text(row, "numberOfFirstVolunteer"),
         campus,
-        is_test: text(row, "isTest") == "1",
-        has_test: text(row, "hasTest") == "1",
+        is_test: scalar(row, "isTest") == "1",
+        has_test: scalar(row, "hasTest") == "1",
     }]
 }
 

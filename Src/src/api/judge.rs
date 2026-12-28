@@ -63,6 +63,20 @@ pub fn fatal(message: &str) -> bool {
     message.contains("限选") && (message.contains('门') || message.contains("学分"))
 }
 
+pub fn processing(message: &str) -> bool {
+    contains_any(
+        message,
+        &[
+            "还没有处理",
+            "尚未处理",
+            "没有处理完",
+            "处理中",
+            "请核对已选",
+            "提交已发出",
+        ],
+    )
+}
+
 pub fn not_open(message: &str) -> bool {
     contains_any(
         message,
