@@ -126,10 +126,9 @@ pub fn simple_plan(name: &str, drop: Option<QuickClass>, add: Option<QuickClass>
         });
     }
     if let (Some(from), Some(to)) = (drop.as_ref(), add.as_ref()) {
-        topology.replace_edges.push((
-            from.teaching_class_id.clone(),
-            to.teaching_class_id.clone(),
-        ));
+        topology
+            .replace_edges
+            .push((from.teaching_class_id.clone(), to.teaching_class_id.clone()));
     }
     solve(&topology)
 }

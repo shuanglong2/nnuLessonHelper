@@ -563,9 +563,7 @@ impl SolveView {
                                 .gap_2()
                                 .child(div().flex_1().child(Input::new(&self.node_id)))
                                 .child(Button::new("solve-paste").label("粘贴").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.paste_clip(window, cx)
-                                    }),
+                                    cx.listener(|this, _, window, cx| this.paste_clip(window, cx)),
                                 )),
                         )
                         .child(Input::new(&self.node_course))
@@ -1136,9 +1134,7 @@ impl SolveView {
             return;
         };
         let clip = parse_class_clip(&text);
-        if clip.teaching_class_id.is_empty()
-            && clip.course_number.is_empty()
-            && clip.kind.is_none()
+        if clip.teaching_class_id.is_empty() && clip.course_number.is_empty() && clip.kind.is_none()
         {
             self.status = "剪贴板里没有可粘贴的课程信息".into();
             cx.notify();

@@ -240,9 +240,7 @@ impl QuickView {
             return;
         };
         let clip = parse_class_clip(&text);
-        if clip.teaching_class_id.is_empty()
-            && clip.course_number.is_empty()
-            && clip.kind.is_none()
+        if clip.teaching_class_id.is_empty() && clip.course_number.is_empty() && clip.kind.is_none()
         {
             self.status = "剪贴板里没有可粘贴的课程信息".into();
             cx.notify();
@@ -428,13 +426,9 @@ impl QuickView {
                             })),
                     )
                     .child(div().flex_1().child(Input::new(id_input)))
-                    .child(
-                        Button::new(paste_id)
-                            .label("粘贴")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.paste_clip(drop, window, cx)
-                            })),
-                    ),
+                    .child(Button::new(paste_id).label("粘贴").on_click(
+                        cx.listener(move |this, _, window, cx| this.paste_clip(drop, window, cx)),
+                    )),
             )
             .child(
                 div()
