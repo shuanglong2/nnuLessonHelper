@@ -2,15 +2,17 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-pub const VERSION: &str = "1";
-pub const VERSION_STAMP: &str = concat!("nnuLessonHelper.version=", "1");
+pub const VERSION: &str = "2";
+pub const VERSION_STAMP: &str = concat!("nnuLessonHelper.version=", "2");
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static EMBEDDED_DAEMON: OnceLock<&'static [u8]> = OnceLock::new();
+static IPC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+static HELPER_MUTEX: OnceLock<isize> = OnceLock::new();
 
 pub fn keep_version() {
     debug_assert!(VERSION_STAMP.ends_with(VERSION));
@@ -29,15 +31,49 @@ pub fn set_embedded_daemon(bytes: &'static [u8]) {
 pub fn init_daemon_args() {
     keep_version();
     let mut data_dir = None;
+    let mut ipc = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--data-dir"
             && let Some(dir) = args.next()
         {
             data_dir = Some(PathBuf::from(dir));
+        } else if arg == "--ipc"
+            && let Some(token) = args.next()
+        {
+            ipc = Some(token);
         }
     }
     set_data_dir(data_dir.unwrap_or_else(app_data_dir));
+    if let Some(token) = ipc.filter(|token| valid_uuid(token)) {
+        set_ipc_token(token);
+    } else if let Some(token) = read_ipc_token() {
+        set_ipc_token(token);
+    }
+}
+
+pub fn claim_helper_instance() -> bool {
+    if let Ok(exe) = env::current_exe()
+        && exe_running(&exe)
+    {
+        notify_helper_running();
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !windows_proc::claim_helper_mutex() {
+            notify_helper_running();
+            return false;
+        }
+    }
+    true
+}
+
+fn notify_helper_running() {
+    #[cfg(windows)]
+    {
+        windows_proc::message_box("Helper 已在运行");
+    }
 }
 
 pub fn helper_dir() -> PathBuf {
@@ -73,6 +109,100 @@ pub fn daemon_log() -> PathBuf {
 
 pub fn daemon_exe() -> PathBuf {
     exe_dir().join("Daemon.exe")
+}
+
+pub fn ipc_token() -> Option<String> {
+    IPC_TOKEN.lock().ok().and_then(|guard| guard.clone())
+}
+
+pub fn set_ipc_token(token: String) {
+    if let Ok(mut guard) = IPC_TOKEN.lock() {
+        *guard = Some(token);
+    }
+}
+
+pub fn load_ipc_token() -> Option<String> {
+    let token = read_ipc_token()?;
+    set_ipc_token(token.clone());
+    Some(token)
+}
+
+pub fn create_ipc_token() -> Result<String, String> {
+    clear_ipc_files()?;
+    let token = new_uuid()?;
+    let path = exe_dir().join(format!("{token}.ipc"));
+    fs::write(&path, token.as_bytes()).map_err(|err| format!("写入 IPC 令牌失败: {err}"))?;
+    set_ipc_token(token.clone());
+    Ok(token)
+}
+
+pub fn clear_ipc_files() -> Result<(), String> {
+    if let Ok(mut guard) = IPC_TOKEN.lock() {
+        *guard = None;
+    }
+    let dir = exe_dir();
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&dir).map_err(|err| format!("读取数据目录失败: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取数据目录失败: {err}"))?;
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipc"))
+        {
+            fs::remove_file(&path).map_err(|err| format!("删除 {} 失败: {err}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_ipc_token() -> Option<String> {
+    let entries = fs::read_dir(exe_dir()).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let is_ipc = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipc"));
+        if is_ipc && valid_uuid(stem) {
+            if found.is_some() {
+                return found;
+            }
+            found = Some(stem.to_string());
+        }
+    }
+    found
+}
+
+fn valid_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+}
+
+fn new_uuid() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows_proc::new_uuid()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前系统不能生成 IPC 令牌".to_string())
+    }
 }
 
 pub fn prepare_runtime() -> Result<PathBuf, String> {
@@ -220,7 +350,7 @@ pub fn exe_running(exe: &Path) -> bool {
     }
 }
 
-fn terminate_exe(exe: &Path) {
+pub fn terminate_exe(exe: &Path) {
     #[cfg(windows)]
     {
         windows_proc::terminate_exe(exe);
@@ -255,6 +385,16 @@ mod windows_proc {
         sz_exe_file: [u16; 260],
     }
 
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut core::ffi::c_void;
@@ -270,6 +410,89 @@ mod windows_proc {
         fn TerminateProcess(process: *mut core::ffi::c_void, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
+        fn CreateMutexW(
+            attrs: *mut core::ffi::c_void,
+            owner: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "rpcrt4")]
+    unsafe extern "system" {
+        fn UuidCreate(uuid: *mut Guid) -> i32;
+    }
+
+    pub fn claim_helper_mutex() -> bool {
+        let name: Vec<u16> = "Local\\FrostDragonMeow.nnuLessonHelper"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
+            if handle.is_null() {
+                return true;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return false;
+            }
+            let _ = super::HELPER_MUTEX.set(handle as isize);
+            true
+        }
+    }
+
+    pub fn message_box(text: &str) {
+        let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let caption: Vec<u16> = "nnuLessonHelper"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                0x0000_0040,
+            );
+        }
+    }
+
+    pub fn new_uuid() -> Result<String, String> {
+        let mut guid = Guid {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        let status = unsafe { UuidCreate(&mut guid) };
+        if status != 0 && status != 1824 {
+            return Err("生成 IPC 令牌失败".to_string());
+        }
+        Ok(format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            guid.data1,
+            guid.data2,
+            guid.data3,
+            guid.data4[0],
+            guid.data4[1],
+            guid.data4[2],
+            guid.data4[3],
+            guid.data4[4],
+            guid.data4[5],
+            guid.data4[6],
+            guid.data4[7]
+        ))
     }
 
     pub fn exe_running(exe: &Path) -> bool {

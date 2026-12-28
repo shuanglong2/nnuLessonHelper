@@ -4,6 +4,9 @@ use nnu_lesson_helper::gui;
 
 fn main() {
     nnu_lesson_helper::paths::keep_version();
+    if !nnu_lesson_helper::paths::claim_helper_instance() {
+        return;
+    }
     nnu_lesson_helper::paths::set_embedded_daemon(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/daemon.exe"

@@ -1063,9 +1063,10 @@ impl AppView {
                     .child(format!("数据目录: {}", paths::exe_dir().display()))
                     .child(format!("缓存: {}", store::db_path().display()))
                     .child(store::note())
-                    .child(
-                        "抢课任务只在 Daemon 内存中, 关闭 Helper 后丢失. 监视任务保存在 Cache.db",
-                    )
+                    .child("抢课任务只在 Daemon 内存中, 关闭 Helper 后仍由 Daemon 继续执行")
+                    .child("监视任务保存在 Cache.db")
+                    .child("关闭 Helper 不会停止 Daemon")
+                    .child("再次打开 Helper 会接回正在运行的 Daemon")
                     .child(kernel::note())
                     .child(if self.mission.daemon_running {
                         "Daemon 正在运行"

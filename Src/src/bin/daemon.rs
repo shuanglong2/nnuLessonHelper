@@ -15,6 +15,11 @@ static STOP: AtomicBool = AtomicBool::new(false);
 fn main() {
     nnu_lesson_helper::paths::keep_version();
     nnu_lesson_helper::paths::init_daemon_args();
+    if nnu_lesson_helper::paths::ipc_token().is_none() {
+        log::init();
+        log::write("Daemon 缺少 IPC 令牌");
+        std::process::exit(1);
+    }
     log::init();
     match ocr::warmup(|_, _| {}) {
         Ok(()) => log::write("远程 OCR 已就绪"),
@@ -25,6 +30,7 @@ fn main() {
     health::start();
     thread::spawn(|| rush::run_loop(false));
     let result = serve();
+    let _ = nnu_lesson_helper::paths::clear_ipc_files();
     log::write("Daemon 退出");
     if let Err(err) = result {
         log::write(&err);
@@ -82,7 +88,9 @@ fn handle_conn(mut stream: Stream) {
     if stop {
         STOP.store(true, Ordering::SeqCst);
         log::write("收到终止请求");
-        let _ = ipc::connect(&ipc::daemon_pipe());
+        let pipe = ipc::daemon_pipe();
+        let _ = nnu_lesson_helper::paths::clear_ipc_files();
+        let _ = ipc::connect(&pipe);
     }
 }
 

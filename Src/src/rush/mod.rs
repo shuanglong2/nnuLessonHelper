@@ -463,6 +463,9 @@ pub fn run_loop(once: bool) {
 }
 
 pub fn daemon_running() -> bool {
+    if paths::ipc_token().is_none() {
+        let _ = paths::load_ipc_token();
+    }
     ipc::ping_daemon().is_ok()
 }
 
@@ -477,21 +480,37 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
     report(18.0, "正在检查 Daemon");
     report(22.0, "正在核对 Daemon 版本");
     let exe = paths::prepare_runtime()?;
-    if daemon_running() {
+    if paths::load_ipc_token().is_some() && daemon_running() {
         report(62.0, "Daemon 已就绪");
         return Ok(());
     }
+    if paths::exe_running(&exe) {
+        report(26.0, "正在等待已有 Daemon");
+        for _ in 0..40 {
+            if EXITING.load(Ordering::SeqCst) {
+                return Err("Helper 正在退出".to_string());
+            }
+            if paths::load_ipc_token().is_some() && daemon_running() {
+                report(62.0, "Daemon 已就绪");
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop_daemon();
+    }
     report(28.0, "正在启动 Daemon");
+    let token = paths::create_ipc_token()?;
     paths::spawn(
         &exe,
         &[
             "--data-dir".to_string(),
             paths::exe_dir().display().to_string(),
+            "--ipc".to_string(),
+            token,
         ],
     )?;
     for step in 0..400 {
         if EXITING.load(Ordering::SeqCst) {
-            stop_daemon();
             return Err("Helper 正在退出".to_string());
         }
         if daemon_running() {
@@ -507,6 +526,9 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
 
 pub fn stop_daemon() {
     let daemon = paths::daemon_exe();
+    if paths::ipc_token().is_none() {
+        let _ = paths::load_ipc_token();
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         if daemon_running() {
@@ -518,14 +540,15 @@ pub fn stop_daemon() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
+    if !paths::wait_exe_gone(&daemon, Duration::from_millis(2000)) {
+        paths::terminate_exe(&daemon);
+        let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
+    }
+    let _ = paths::clear_ipc_files();
 }
 
 pub fn stop_for_exit() {
-    if EXITING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    stop_daemon();
+    EXITING.store(true, Ordering::SeqCst);
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {

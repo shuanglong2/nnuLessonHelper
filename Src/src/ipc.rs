@@ -1,4 +1,3 @@
-use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -145,14 +144,11 @@ impl DaemonResponse {
     }
 }
 
-pub fn instance_id() -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    paths::exe_dir().hash(&mut hasher);
-    format!("{:x}", hasher.finish())
-}
-
 pub fn daemon_pipe() -> String {
-    format!("nnu-daemon-{}", instance_id())
+    match paths::ipc_token() {
+        Some(token) => format!("nnu-daemon-{token}"),
+        None => "nnu-daemon-missing".to_string(),
+    }
 }
 
 pub fn connect(name: &str) -> Result<Stream, String> {

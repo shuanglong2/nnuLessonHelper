@@ -15,13 +15,13 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 - `Helper.exe`: 图形界面, 内含 Daemon
 - 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
 
-运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时核对 Daemon 与 Helper 的硬编码版本, 对不上就清空该目录并重新释放 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止.
+一台电脑只运行一个 Helper. 再次打开时如果 Helper 已在运行, 新进程直接退出. 运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时核对 Daemon 与 Helper 的硬编码版本, 对不上就清空该目录并重新释放 Daemon. Helper 拉起 Daemon 时生成 `{UUID}.ipc`, UUID 作为 IPC 令牌. 若目录里已有 `.ipc`, Helper 直接用该令牌连接仍在运行的 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时不停止 Daemon.
 
 Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
 程序不建立在登录之上. Daemon 每 0.5 秒检查选课服务器. 服务器在线时正常登录、同步缓存和执行; 离线或重启时冻结监视. 顶栏显示姓名、时间、在线或离线, 以及延迟. 进入后默认打开课程推荐. 服务器恢复后立即重新登录并继续监视.
 
-`Cache.db` 在服务器正常时保存分类、课程名称、课程编号、教学班编号、人数和类型等. 离线时仍可查询课程, 并添加或编辑任务. 抢课任务只放在 Daemon 内存里, 经 IPC 加入, 关闭 Helper 后丢失. 监视任务写入 `Cache.db`, 再经 IPC 同步给 Daemon.
+`Cache.db` 在服务器正常时保存分类、课程名称、课程编号、教学班编号、人数和类型等. 离线时仍可查询课程, 并添加或编辑任务. 抢课任务只放在 Daemon 内存里, 经 IPC 加入, 关闭 Helper 后仍由 Daemon 继续执行. 监视任务写入 `Cache.db`, 再经 IPC 同步给 Daemon.
 
 课程页查询、选课和退课都由 Daemon 执行, Helper 只显示结果. 抢课和监视进入列队管理. 快速任务和求解任务在独立窗口里完成, 确认后才入队. 新任务默认暂停, 在列队卡片上单独启动、暂停、删除. 执行中的任务要等本轮结束.
 
