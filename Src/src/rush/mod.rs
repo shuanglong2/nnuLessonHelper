@@ -292,10 +292,8 @@ pub fn run_loop(once: bool) {
                                         lost = true;
                                     }
                                 } else {
-                                    let _ = backend::store_live_pair(
-                                        school.clone(),
-                                        session.clone(),
-                                    );
+                                    let _ =
+                                        backend::store_live_pair(school.clone(), session.clone());
                                 }
                                 if let Some(open) = rush_open {
                                     aligned_open = Some(open);
@@ -310,10 +308,8 @@ pub fn run_loop(once: bool) {
                                     && now < open - FIRE_AHEAD_MS
                                 {
                                     let _ = clock.align_second(school, session);
-                                    let _ = backend::store_live_pair(
-                                        school.clone(),
-                                        session.clone(),
-                                    );
+                                    let _ =
+                                        backend::store_live_pair(school.clone(), session.clone());
                                     aligned_edge = true;
                                 }
                             }
