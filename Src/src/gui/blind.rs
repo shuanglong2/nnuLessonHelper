@@ -87,8 +87,7 @@ impl BlindView {
             allow_untagged: true,
             tag_options,
             tag_checked,
-            status: "选择博雅小类后入队. 有新课开放或空闲且不冲突就选, 满 3 门或 7 学分停止"
-                .into(),
+            status: "选择博雅小类后入队. 有新课开放或空闲且不冲突就选, 满 3 门或 7 学分停止".into(),
             busy: false,
             close_after: false,
         }

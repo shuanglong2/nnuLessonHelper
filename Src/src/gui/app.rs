@@ -1409,9 +1409,12 @@ impl AppView {
                                 .when(!course.department.is_empty(), |this| {
                                     this.child(Tag::info().child(course.department.clone()))
                                 })
-                                .children(course.tags.iter().map(|tag| {
-                                    Tag::danger().outline().child(tag.clone())
-                                }))
+                                .children(
+                                    course
+                                        .tags
+                                        .iter()
+                                        .map(|tag| Tag::danger().outline().child(tag.clone())),
+                                )
                                 .child(
                                     Tag::warning()
                                         .outline()

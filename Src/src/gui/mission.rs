@@ -160,11 +160,11 @@ impl AppView {
                                     )
                                     .when(kind == JobKind::Watch, |this| {
                                         this.child(
-                                            Button::new("queue-blind")
-                                                .label("盲抢")
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                            Button::new("queue-blind").label("盲抢").on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     this.open_blind_window(cx)
-                                                })),
+                                                }),
+                                            ),
                                         )
                                     })
                                     .child(

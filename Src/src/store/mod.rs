@@ -254,7 +254,11 @@ pub fn cached_catalog(kind: CourseKind) -> Vec<Course> {
 
 pub fn put_catalog(kind: CourseKind, courses: &[Course]) {
     put_json(&format!("catalog:v1:{}", kind.code()), &courses.to_vec());
-    remember_course_tags(courses.iter().flat_map(|course| course.tags.iter().cloned()));
+    remember_course_tags(
+        courses
+            .iter()
+            .flat_map(|course| course.tags.iter().cloned()),
+    );
 }
 
 pub fn cached_course_tags() -> Vec<String> {
@@ -293,7 +297,11 @@ pub fn merge_catalog(kind: CourseKind, courses: &[Course]) {
         }
     }
     put_catalog(kind, &catalog);
-    remember_course_tags(courses.iter().flat_map(|course| course.tags.iter().cloned()));
+    remember_course_tags(
+        courses
+            .iter()
+            .flat_map(|course| course.tags.iter().cloned()),
+    );
 }
 
 pub fn query_catalog(query: &CourseQuery) -> CoursePage {
