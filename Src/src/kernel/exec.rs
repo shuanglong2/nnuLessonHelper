@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1216,12 +1216,8 @@ fn watch_add(
         let test_id = if let Some(id) = preset_test.clone() {
             Some(id)
         } else if need_test {
-            match school.pick_test_class(
-                &session.student,
-                &session.token,
-                kind,
-                teaching_class_id,
-            ) {
+            match school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)
+            {
                 Ok(id) => id,
                 Err(err) if api::session_expired(&err) => return Err(err),
                 Err(err) if keep_trying(&err, pace, started) => {

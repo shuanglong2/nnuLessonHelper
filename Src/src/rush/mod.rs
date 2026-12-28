@@ -840,7 +840,10 @@ fn watch_wait_message(err: &str, interval_ms: u128) -> String {
 fn watch_waiting() -> bool {
     store::list_jobs().into_iter().any(|job| {
         job.kind == JobKind::Watch
-            && matches!(job.status, JobStatus::Queued | JobStatus::Waiting | JobStatus::Running)
+            && matches!(
+                job.status,
+                JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+            )
     })
 }
 
@@ -852,10 +855,9 @@ fn watch_busy() -> bool {
             .lock()
             .ok()
             .and_then(|guard| {
-                guard.as_ref().map(|set| {
-                    set.iter()
-                        .any(|id| id.starts_with(JobKind::Watch.label()))
-                })
+                guard
+                    .as_ref()
+                    .map(|set| set.iter().any(|id| id.starts_with(JobKind::Watch.label())))
             })
             .unwrap_or(false)
 }
