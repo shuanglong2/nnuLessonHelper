@@ -15,7 +15,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 - `Helper.exe`: 图形界面, 内含 Daemon
 - 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
 
-一台电脑只运行一个 Helper. 再次打开时如果 Helper 已在运行, 新进程直接退出. 运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时核对 Daemon 与 Helper 的硬编码版本, 对不上就清空该目录并重新释放 Daemon. Helper 拉起 Daemon 时生成 `{UUID}.ipc`, UUID 作为 IPC 令牌. 若目录里已有 `.ipc`, Helper 直接用该令牌连接仍在运行的 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时不停止 Daemon.
+一台电脑只运行一个 Helper. 再次打开时如果 Helper 已在运行, 新进程直接退出. 运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时先看 Daemon 的硬编码版本, 对不上就先终止正在运行的 Daemon, 再清空该目录并重新释放. Helper 拉起 Daemon 时生成 `{UUID}.ipc`, UUID 作为 IPC 令牌. 若目录里已有 `.ipc`, Helper 直接用该令牌连接仍在运行的 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时不停止 Daemon.
 
 Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 

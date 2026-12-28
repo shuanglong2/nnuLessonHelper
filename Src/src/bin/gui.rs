@@ -12,6 +12,9 @@ fn main() {
         "/daemon.exe"
     )));
     nnu_lesson_helper::paths::set_data_dir(nnu_lesson_helper::paths::app_data_dir());
-    let _ = nnu_lesson_helper::paths::prepare_runtime();
+    if let Err(err) = nnu_lesson_helper::paths::prepare_runtime() {
+        nnu_lesson_helper::paths::report_runtime_error(&err);
+        return;
+    }
     gui::run();
 }

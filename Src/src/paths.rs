@@ -76,6 +76,17 @@ fn notify_helper_running() {
     }
 }
 
+pub fn report_runtime_error(err: &str) {
+    #[cfg(windows)]
+    {
+        windows_proc::message_box(err);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+    }
+}
+
 pub fn helper_dir() -> PathBuf {
     env::current_exe()
         .ok()
@@ -213,18 +224,12 @@ pub fn prepare_runtime() -> Result<PathBuf, String> {
     let had_daemon = dest.is_file();
     if had_daemon && daemon_version_matches(&dest) {
         if daemon_bytes_differ(&dest) {
-            if exe_running(&dest) {
-                terminate_exe(&dest);
-                let _ = wait_exe_gone(&dest, Duration::from_millis(3000));
-            }
+            stop_daemon_for_replace()?;
             let _ = clear_ipc_files();
         }
         return prepare_daemon();
     }
-    if exe_running(&dest) {
-        terminate_exe(&dest);
-        let _ = wait_exe_gone(&dest, Duration::from_millis(3000));
-    }
+    stop_daemon_for_replace()?;
     wipe_data_dir()?;
     fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
     let extracted = prepare_daemon()?;
@@ -232,6 +237,20 @@ pub fn prepare_runtime() -> Result<PathBuf, String> {
         migrate_from_helper_dir();
     }
     Ok(extracted)
+}
+
+fn stop_daemon_for_replace() -> Result<(), String> {
+    let dest = daemon_exe();
+    if !exe_running(&dest) {
+        return Ok(());
+    }
+    terminate_exe(&dest);
+    if wait_exe_gone(&dest, Duration::from_secs(8)) {
+        thread::sleep(Duration::from_millis(200));
+        Ok(())
+    } else {
+        Err("无法终止正在运行的 Daemon, 不能删除旧文件".to_string())
+    }
 }
 
 pub fn prepare_daemon() -> Result<PathBuf, String> {
@@ -290,7 +309,15 @@ fn wipe_data_dir() -> Result<(), String> {
         } else {
             fs::remove_file(&path)
         };
-        result.map_err(|err| format!("清理 {} 失败: {err}", path.display()))?;
+        if result.is_err() {
+            thread::sleep(Duration::from_millis(200));
+            let retry = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            retry.map_err(|err| format!("清理 {} 失败: {err}", path.display()))?;
+        }
     }
     Ok(())
 }
@@ -514,26 +541,30 @@ mod windows_proc {
     }
 
     pub fn terminate_exe(exe: &Path) {
-        let Some(pid) = find_pid(exe) else {
-            return;
-        };
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if handle.is_null() {
-                return;
+        for pid in find_pids(exe) {
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if handle.is_null() {
+                    continue;
+                }
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
             }
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
         }
     }
 
     fn find_pid(exe: &Path) -> Option<u32> {
+        find_pids(exe).into_iter().next()
+    }
+
+    fn find_pids(exe: &Path) -> Vec<u32> {
         let target = normalize(exe);
         let self_pid = unsafe { GetCurrentProcessId() };
+        let mut pids = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap as isize == -1 {
-                return None;
+                return pids;
             }
             let mut entry = ProcessEntry32W {
                 dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
@@ -554,14 +585,13 @@ mod windows_proc {
                     && pid != self_pid
                     && process_path(pid).is_some_and(|path| normalize(&path) == target)
                 {
-                    CloseHandle(snap);
-                    return Some(pid);
+                    pids.push(pid);
                 }
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
         }
-        None
+        pids
     }
 
     fn process_path(pid: u32) -> Option<std::path::PathBuf> {
