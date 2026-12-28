@@ -208,6 +208,10 @@ impl CourseKind {
         matches!(self, CourseKind::Public | CourseKind::School)
     }
 
+    pub fn can_add(self) -> bool {
+        !matches!(self, CourseKind::School)
+    }
+
     fn endpoint(self) -> &'static str {
         match self {
             CourseKind::Recommend => "recommendedCourse.do",
@@ -1532,7 +1536,7 @@ fn course_category(row: &Value) -> String {
 }
 
 fn parse_course(row: &Value, class_row: bool) -> Course {
-    let classes = if class_row {
+    let mut classes = if class_row {
         vec![parse_class(row)]
     } else {
         row["tcList"]
@@ -1543,6 +1547,16 @@ fn parse_course(row: &Value, class_row: bool) -> Course {
             .map(parse_class)
             .collect()
     };
+    let course_number = first_text(row, &["courseNumber", "KCH"]);
+    let course_name = first_text(row, &["courseName", "KCM", "name"]);
+    for class in &mut classes {
+        if class.course_number.is_empty() {
+            class.course_number = course_number.clone();
+        }
+        if class.course_name.is_empty() {
+            class.course_name = course_name.clone();
+        }
+    }
     let class_count = if class_row {
         "1".to_string()
     } else {

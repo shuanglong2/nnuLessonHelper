@@ -1,4 +1,5 @@
 mod app;
+mod clip;
 mod graph;
 mod mission;
 mod quick;

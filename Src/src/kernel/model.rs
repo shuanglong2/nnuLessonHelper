@@ -31,6 +31,8 @@ pub struct CourseNode {
     pub test_teaching_class_id: String,
     #[serde(default)]
     pub slots: Vec<(u32, u32, u32)>,
+    #[serde(default)]
+    pub kind_resolved: bool,
 }
 
 impl Default for CourseNode {
@@ -53,24 +55,9 @@ impl Default for CourseNode {
             has_test: false,
             test_teaching_class_id: String::new(),
             slots: Vec::new(),
+            kind_resolved: false,
         }
     }
-}
-
-pub fn course_number_from_class_id(raw: &str) -> Option<String> {
-    let id: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect();
-    if id.len() < 21 {
-        return None;
-    }
-    let core = &id[id.len() - 21..];
-    if !core.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    Some(core[9..19].to_string())
 }
 
 impl CourseNode {

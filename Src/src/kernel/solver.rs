@@ -72,50 +72,74 @@ struct Solver<'a> {
     start: Schedule,
 }
 
-pub fn simple_plan(name: &str, drop_id: Option<&str>, add_id: Option<&str>) -> Plan {
-    let drop_id = drop_id.map(str::trim).filter(|id| !id.is_empty());
-    let add_id = add_id.map(str::trim).filter(|id| !id.is_empty());
-    if drop_id.is_none() && add_id.is_none() {
+pub struct QuickClass {
+    pub teaching_class_id: String,
+    pub course_number: String,
+    pub kind: crate::api::CourseKind,
+    pub kind_resolved: bool,
+}
+
+pub fn simple_plan(name: &str, drop: Option<QuickClass>, add: Option<QuickClass>) -> Plan {
+    if drop.is_none() && add.is_none() {
         return Plan::failed(name, "请至少勾选退课或选课", Topology::default());
     }
-    if drop_id.is_some() && drop_id == add_id {
+    if drop.as_ref().map(|item| item.teaching_class_id.as_str())
+        == add.as_ref().map(|item| item.teaching_class_id.as_str())
+    {
         return Plan::failed(name, "退课和选课不能是同一个教学班", Topology::default());
     }
     let mut topology = Topology {
         name: name.to_string(),
         ..Topology::default()
     };
-    if let Some(id) = drop_id {
+    if let Some(item) = drop.as_ref() {
+        let group = nonempty_group(&item.course_number, &item.teaching_class_id);
         topology.nodes.push(CourseNode {
-            teaching_class_id: id.to_string(),
-            label: id.to_string(),
-            group: id.to_string(),
+            teaching_class_id: item.teaching_class_id.clone(),
+            label: item.teaching_class_id.clone(),
+            group: group.clone(),
+            course_number: item.course_number.clone(),
+            kind: item.kind,
+            kind_resolved: item.kind_resolved,
             selected: true,
             target: false,
             rank: 2,
             ..CourseNode::default()
         });
-        if add_id.is_none() {
-            topology.allow_empty.push(id.to_string());
+        if add.is_none() {
+            topology.allow_empty.push(group);
         }
     }
-    if let Some(id) = add_id {
+    if let Some(item) = add.as_ref() {
+        let group = nonempty_group(&item.course_number, &item.teaching_class_id);
         topology.nodes.push(CourseNode {
-            teaching_class_id: id.to_string(),
-            label: id.to_string(),
-            group: drop_id.unwrap_or(id).to_string(),
+            teaching_class_id: item.teaching_class_id.clone(),
+            label: item.teaching_class_id.clone(),
+            group,
+            course_number: item.course_number.clone(),
+            kind: item.kind,
+            kind_resolved: item.kind_resolved,
             selected: false,
             target: true,
             rank: 1,
             ..CourseNode::default()
         });
     }
-    if let (Some(from), Some(to)) = (drop_id, add_id) {
-        topology
-            .replace_edges
-            .push((from.to_string(), to.to_string()));
+    if let (Some(from), Some(to)) = (drop.as_ref(), add.as_ref()) {
+        topology.replace_edges.push((
+            from.teaching_class_id.clone(),
+            to.teaching_class_id.clone(),
+        ));
     }
     solve(&topology)
+}
+
+fn nonempty_group(course_number: &str, teaching_class_id: &str) -> String {
+    if course_number.trim().is_empty() {
+        teaching_class_id.to_string()
+    } else {
+        course_number.trim().to_string()
+    }
 }
 
 pub fn solve(topology: &Topology) -> Plan {
@@ -972,10 +996,10 @@ fn normalize(topology: &mut Topology) {
     }
     for node in &mut topology.nodes {
         node.teaching_class_id = node.teaching_class_id.trim().to_string();
-        if let Some(course) = super::model::course_number_from_class_id(&node.teaching_class_id) {
-            node.course_number = course.clone();
-            node.group = course;
-        } else if node.group.trim().is_empty() {
+        if node.course_number.trim().is_empty() && !node.group.trim().is_empty() {
+            node.course_number = node.group.trim().to_string();
+        }
+        if node.group.trim().is_empty() {
             node.group = if node.course_number.trim().is_empty() {
                 node.teaching_class_id.clone()
             } else {

@@ -59,6 +59,44 @@ impl Pace {
     }
 }
 
+pub fn bind_plan_kinds(plan: &mut Plan) -> Result<(), String> {
+    let add_ids: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.op == StepOp::Add)
+        .map(|step| step.teaching_class_id.clone())
+        .collect();
+    for id in add_ids {
+        let Some(node) = plan
+            .topology
+            .nodes
+            .iter()
+            .find(|node| node.teaching_class_id == id)
+        else {
+            return Err(format!("{id} 缺少选课节点"));
+        };
+        if node.course_number.trim().is_empty() && node.group.trim().is_empty() {
+            return Err(format!("{id} 缺少课程编号, 请粘贴或填写"));
+        }
+        if !node.kind_resolved || !node.kind.can_add() {
+            return Err(format!("{id} 缺少课程类型, 请粘贴或填写"));
+        }
+    }
+    Ok(())
+}
+
+pub fn needs_kind_bind(plan: &Plan) -> bool {
+    plan.steps.iter().any(|step| {
+        step.op == StepOp::Add
+            && plan
+                .topology
+                .nodes
+                .iter()
+                .find(|node| node.teaching_class_id == step.teaching_class_id)
+                .is_none_or(|node| !node.kind_resolved || !node.kind.can_add())
+    })
+}
+
 fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> ExecReport {
     let mut log = Vec::new();
     if !plan.success {
@@ -91,6 +129,16 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
     {
         log.push("预选阶段退选的是志愿, 抽签前仍可再改".to_string());
     }
+
+    let mut plan = plan.clone();
+    if let Err(err) = bind_plan_kinds(&mut plan) {
+        return ExecReport {
+            ok: false,
+            message: err,
+            log,
+        };
+    }
+    let plan = &plan;
 
     let mut held = match snapshot(school, session) {
         Ok(ids) => ids,
@@ -498,9 +546,10 @@ fn add_class(
         .nodes
         .iter()
         .find(|node| node.teaching_class_id == teaching_class_id);
-    let kind = node
-        .map(|node| node.kind)
-        .unwrap_or(crate::api::CourseKind::Recommend);
+    let kind = match node {
+        Some(node) if node.kind_resolved && node.kind.can_add() => node.kind,
+        _ => return Err(format!("{teaching_class_id} 缺少课程类型, 请粘贴或填写")),
+    };
     let test_id = match node {
         Some(node) if node.has_test && node.test_teaching_class_id.is_empty() => {
             school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)?

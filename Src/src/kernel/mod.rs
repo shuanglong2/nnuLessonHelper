@@ -2,12 +2,11 @@ mod exec;
 mod model;
 mod solver;
 
-pub use exec::{check_ready, execute, execute_rush};
+pub use exec::{bind_plan_kinds, check_ready, execute, execute_rush, needs_kind_bind};
 pub use model::{
     Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
-    course_number_from_class_id,
 };
-pub use solver::{parse_meetings, quick_topologies, simple_plan, solve};
+pub use solver::{QuickClass, parse_meetings, quick_topologies, simple_plan, solve};
 
 pub fn ready() -> bool {
     true

@@ -2355,7 +2355,7 @@ impl AppView {
             panel = panel.child(empty_card("这门课没有教学班"));
         } else {
             for class in &course.classes {
-                panel = panel.child(self.class_card(class, cx, operable));
+                panel = panel.child(self.class_card(class, &course.number, cx, operable));
             }
         }
         panel.into_any_element()
@@ -2364,10 +2364,17 @@ impl AppView {
     fn class_card(
         &self,
         class: &TeachingClass,
+        course_number: &str,
         cx: &mut Context<Self>,
         operable: bool,
     ) -> impl IntoElement {
         let class_id = class.id.clone();
+        let course_number = if class.course_number.is_empty() {
+            course_number.to_string()
+        } else {
+            class.course_number.clone()
+        };
+        let clip = super::clip::format_class_clip(&course_number, self.kind, &class.id);
         let title = format!("{} {}", class.course_name, class.teacher);
         let chosen = class.chosen;
         let phase = self.phase();
@@ -2441,10 +2448,10 @@ impl AppView {
                                 Button::new(SharedString::from(format!("copy-{}", class.id)))
                                     .warning()
                                     .small()
-                                    .label("复制编号")
+                                    .label("复制信息")
                                     .on_click(cx.listener({
-                                        let class_id = class_id.clone();
-                                        move |this, _, _, cx| this.copy_text(class_id.clone(), cx)
+                                        let clip = clip.clone();
+                                        move |this, _, _, cx| this.copy_text(clip.clone(), cx)
                                     })),
                             )
                             .when(operable && !chosen, |this| {

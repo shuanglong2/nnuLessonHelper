@@ -141,6 +141,15 @@ pub fn tick(
             store::put_job(&job);
             continue;
         }
+        if kernel::needs_kind_bind(&job.plan) {
+            match kernel::bind_plan_kinds(&mut job.plan) {
+                Ok(()) => store::put_job(&job),
+                Err(err) => {
+                    mark_waiting(&mut job, &err);
+                    continue;
+                }
+            }
+        }
         let open_at_ms = resolve_open_ms(&job, session);
         if job.kind == JobKind::Watch {
             if let Some(open_at) = job.open_at {
