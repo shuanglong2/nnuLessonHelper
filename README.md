@@ -15,9 +15,9 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 - `Helper.exe`: 图形界面, 内含 Daemon
 - 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
 
-运行 `Helper.exe` 后, Helper 把 Daemon 解压到 `%Temp%\nnuLessonHelper`, 再通过 named pipe 拉起并连接. Daemon 的 `Cache.db`、`auth.json` 和 `daemon.log` 仍写在 Helper 所在目录. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, 然后删除临时目录里的 Daemon.
+运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时核对 Daemon 与 Helper 的硬编码版本, 对不上就清空该目录并重新释放 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止.
 
-Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
+Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
 程序不建立在登录之上. Daemon 每 0.5 秒检查选课服务器. 服务器在线时正常登录、同步缓存和执行; 离线或重启时冻结监视. 顶栏显示姓名、时间、在线或离线, 以及延迟. 进入后默认打开课程推荐. 服务器恢复后立即重新登录并继续监视.
 

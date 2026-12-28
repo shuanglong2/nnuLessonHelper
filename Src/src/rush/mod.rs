@@ -475,12 +475,12 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
         return Err("Helper 正在退出".to_string());
     }
     report(18.0, "正在检查 Daemon");
+    report(22.0, "正在核对 Daemon 版本");
+    let exe = paths::prepare_runtime()?;
     if daemon_running() {
         report(62.0, "Daemon 已就绪");
         return Ok(());
     }
-    report(24.0, "正在解压 Daemon");
-    let exe = paths::prepare_daemon()?;
     report(28.0, "正在启动 Daemon");
     paths::spawn(
         &exe,
@@ -519,7 +519,6 @@ pub fn stop_daemon() {
         thread::sleep(Duration::from_millis(50));
     }
     let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
-    paths::remove_daemon();
 }
 
 pub fn stop_for_exit() {

@@ -1,14 +1,22 @@
 use std::env;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
+pub const VERSION: &str = "1";
+pub const VERSION_STAMP: &str = concat!("nnuLessonHelper.version=", "1");
+
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static EMBEDDED_DAEMON: OnceLock<&'static [u8]> = OnceLock::new();
+
+pub fn keep_version() {
+    debug_assert!(VERSION_STAMP.ends_with(VERSION));
+    std::hint::black_box(VERSION);
+    std::hint::black_box(VERSION_STAMP);
+}
 
 pub fn set_data_dir(dir: PathBuf) {
     let _ = DATA_DIR.set(dir);
@@ -19,14 +27,17 @@ pub fn set_embedded_daemon(bytes: &'static [u8]) {
 }
 
 pub fn init_daemon_args() {
+    keep_version();
+    let mut data_dir = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--data-dir"
             && let Some(dir) = args.next()
         {
-            set_data_dir(PathBuf::from(dir));
+            data_dir = Some(PathBuf::from(dir));
         }
     }
+    set_data_dir(data_dir.unwrap_or_else(app_data_dir));
 }
 
 pub fn helper_dir() -> PathBuf {
@@ -36,8 +47,16 @@ pub fn helper_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn app_data_dir() -> PathBuf {
+    env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(helper_dir)
+        .join("FrostDragonMeow")
+        .join("nnuLessonHelper")
+}
+
 pub fn exe_dir() -> PathBuf {
-    DATA_DIR.get().cloned().unwrap_or_else(helper_dir)
+    DATA_DIR.get().cloned().unwrap_or_else(app_data_dir)
 }
 
 pub fn cache_path() -> PathBuf {
@@ -53,7 +72,29 @@ pub fn daemon_log() -> PathBuf {
 }
 
 pub fn daemon_exe() -> PathBuf {
-    daemon_dir().join("Daemon.exe")
+    exe_dir().join("Daemon.exe")
+}
+
+pub fn prepare_runtime() -> Result<PathBuf, String> {
+    keep_version();
+    fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
+    stop_legacy_temp_daemon();
+    let dest = daemon_exe();
+    let had_daemon = dest.is_file();
+    if had_daemon && daemon_version_matches(&dest) {
+        return prepare_daemon();
+    }
+    if exe_running(&dest) {
+        terminate_exe(&dest);
+        let _ = wait_exe_gone(&dest, Duration::from_millis(3000));
+    }
+    wipe_data_dir()?;
+    fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
+    let extracted = prepare_daemon()?;
+    if !had_daemon {
+        migrate_from_helper_dir();
+    }
+    Ok(extracted)
 }
 
 pub fn prepare_daemon() -> Result<PathBuf, String> {
@@ -68,29 +109,78 @@ pub fn prepare_daemon() -> Result<PathBuf, String> {
     if dest.is_file() && fs::read(&dest).ok().as_deref() == Some(bytes) {
         return Ok(dest);
     }
-    fs::create_dir_all(daemon_dir()).map_err(|err| format!("创建临时目录失败: {err}"))?;
+    fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
     match fs::write(&dest, bytes) {
         Ok(()) => Ok(dest),
-        Err(err) if dest.is_file() && exe_running(&dest) => {
+        Err(err) if dest.is_file() && exe_running(&dest) && daemon_version_matches(&dest) => {
             let _ = err;
             Ok(dest)
         }
-        Err(err) => Err(format!("解压 Daemon 失败: {err}")),
+        Err(err) => Err(format!("释放 Daemon 失败: {err}")),
     }
 }
 
-pub fn remove_daemon() {
-    let dest = daemon_exe();
-    let _ = fs::remove_file(&dest);
-    let _ = fs::remove_dir(daemon_dir());
+fn daemon_version_matches(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .is_some_and(|bytes| contains_bytes(&bytes, VERSION_STAMP.as_bytes()))
 }
 
-fn daemon_dir() -> PathBuf {
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn wipe_data_dir() -> Result<(), String> {
+    let dir = exe_dir();
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&dir).map_err(|err| format!("读取数据目录失败: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("读取数据目录失败: {err}"))?;
+        let path = entry.path();
+        let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        result.map_err(|err| format!("清理 {} 失败: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn migrate_from_helper_dir() {
+    let src_dir = helper_dir();
+    if src_dir == exe_dir() {
+        return;
+    }
+    for name in ["Cache.db", "auth.json", "daemon.log"] {
+        let dest = exe_dir().join(name);
+        let src = src_dir.join(name);
+        if !dest.exists() && src.is_file() {
+            let _ = fs::copy(&src, &dest);
+        }
+    }
+}
+
+fn stop_legacy_temp_daemon() {
+    use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    exe_dir().hash(&mut hasher);
-    env::temp_dir()
+    helper_dir().hash(&mut hasher);
+    let legacy = env::temp_dir()
         .join("nnuLessonHelper")
         .join(format!("{:x}", hasher.finish()))
+        .join("Daemon.exe");
+    if exe_running(&legacy) {
+        terminate_exe(&legacy);
+        let _ = wait_exe_gone(&legacy, Duration::from_millis(3000));
+    }
+    let _ = fs::remove_file(&legacy);
+    if let Some(dir) = legacy.parent() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 pub fn spawn(exe: &Path, args: &[String]) -> Result<Child, String> {
@@ -130,6 +220,17 @@ pub fn exe_running(exe: &Path) -> bool {
     }
 }
 
+fn terminate_exe(exe: &Path) {
+    #[cfg(windows)]
+    {
+        windows_proc::terminate_exe(exe);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+    }
+}
+
 #[cfg(windows)]
 mod windows_proc {
     use std::ffi::OsString;
@@ -137,6 +238,7 @@ mod windows_proc {
     use std::path::Path;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -165,17 +267,36 @@ mod windows_proc {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
+        fn TerminateProcess(process: *mut core::ffi::c_void, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
     }
 
     pub fn exe_running(exe: &Path) -> bool {
+        find_pid(exe).is_some()
+    }
+
+    pub fn terminate_exe(exe: &Path) {
+        let Some(pid) = find_pid(exe) else {
+            return;
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                return;
+            }
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+
+    fn find_pid(exe: &Path) -> Option<u32> {
         let target = normalize(exe);
         let self_pid = unsafe { GetCurrentProcessId() };
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap as isize == -1 {
-                return false;
+                return None;
             }
             let mut entry = ProcessEntry32W {
                 dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
@@ -197,13 +318,13 @@ mod windows_proc {
                     && process_path(pid).is_some_and(|path| normalize(&path) == target)
                 {
                     CloseHandle(snap);
-                    return true;
+                    return Some(pid);
                 }
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
         }
-        false
+        None
     }
 
     fn process_path(pid: u32) -> Option<std::path::PathBuf> {

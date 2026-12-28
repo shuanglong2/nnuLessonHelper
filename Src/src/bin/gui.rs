@@ -3,10 +3,12 @@
 use nnu_lesson_helper::gui;
 
 fn main() {
-    nnu_lesson_helper::paths::set_data_dir(nnu_lesson_helper::paths::helper_dir());
+    nnu_lesson_helper::paths::keep_version();
     nnu_lesson_helper::paths::set_embedded_daemon(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/daemon.exe"
     )));
+    nnu_lesson_helper::paths::set_data_dir(nnu_lesson_helper::paths::app_data_dir());
+    let _ = nnu_lesson_helper::paths::prepare_runtime();
     gui::run();
 }

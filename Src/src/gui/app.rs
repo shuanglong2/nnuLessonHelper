@@ -1060,7 +1060,7 @@ impl AppView {
                     .flex_col()
                     .gap_2()
                     .child("Helper 负责界面和规划, Daemon 负责登录、查询和执行")
-                    .child(format!("运行目录: {}", paths::exe_dir().display()))
+                    .child(format!("数据目录: {}", paths::exe_dir().display()))
                     .child(format!("缓存: {}", store::db_path().display()))
                     .child(store::note())
                     .child(

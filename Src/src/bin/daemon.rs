@@ -13,6 +13,7 @@ use nnu_lesson_helper::store;
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
+    nnu_lesson_helper::paths::keep_version();
     nnu_lesson_helper::paths::init_daemon_args();
     log::init();
     match ocr::warmup(|_, _| {}) {

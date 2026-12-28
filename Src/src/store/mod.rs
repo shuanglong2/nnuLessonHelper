@@ -22,7 +22,7 @@ pub fn ready() -> bool {
 }
 
 pub fn note() -> &'static str {
-    "运行目录 Cache.db 缓存分类、课程、教学班、已选、课表和监视任务"
+    "数据目录 Cache.db 缓存分类、课程、教学班、已选、课表和监视任务"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
