@@ -113,7 +113,7 @@ impl SchoolClock {
     }
 }
 
-pub(crate) fn tick(
+fn tick(
     school: &School,
     session: &Session,
     clock: &SchoolClock,
