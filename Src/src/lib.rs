@@ -1,4 +1,3 @@
-pub mod analyse;
 pub mod api;
 pub mod auth;
 pub mod gui;

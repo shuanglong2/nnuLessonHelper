@@ -1,6 +1,6 @@
 # nnuLessonHelper
 
-NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和手动操作, Daemon 负责后台任务.
+NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和课程操作, Daemon 负责后台任务.
 
 ## 目录
 
@@ -15,7 +15,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. GUI 负责管理和手动操�
 - `nnu-lesson-helper.exe`: 图形界面
 - `nnu-lesson-daemon.exe`: 后台进程
 
-手动选课在 GUI 里直接提交. 抢课和监视进入列队管理. 快速任务和求解任务在独立窗口里完成, 确认后才入队. 新任务默认暂停, 在列队卡片上单独启动、暂停、删除. Daemon 不会自动运行, 只在主页启动和关闭. 执行中的任务要等本轮结束.
+课程页选课在 GUI 里直接提交. 抢课和监视进入列队管理. 快速任务和求解任务在独立窗口里完成, 确认后才入队. 新任务默认暂停, 在列队卡片上单独启动、暂停、删除. Daemon 不会自动运行, 只在主页启动和关闭. 执行中的任务要等本轮结束.
 
 选课分两个阶段, 程序按轮次 `typeCode` 适配. `02` 是正选 / 补选, 进入 `grablessons.do`.
 
@@ -39,7 +39,6 @@ Src/src/
   kernel/    求解, 执行, Failover, Rollback
   rush/      抢课列队和 Daemon 调度
   watch/     监视余量与冲突后交给 Kernel
-  analyse/   分析占位
   gui/       左树右页界面, 抢课和监视进入列队, 快速和求解用独立窗口
   bin/       GUI 与 Daemon 入口
 ```

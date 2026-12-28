@@ -1519,6 +1519,18 @@ fn place_has_week(place: &str, week: u32) -> bool {
     true
 }
 
+fn course_category(row: &Value) -> String {
+    first_text(
+        row,
+        &[
+            "publicCourseTypeName2",
+            "publicCourseTypeName",
+            "typeName",
+            "courseTypeName",
+        ],
+    )
+}
+
 fn parse_course(row: &Value, class_row: bool) -> Course {
     let classes = if class_row {
         vec![parse_class(row)]
@@ -1545,7 +1557,7 @@ fn parse_course(row: &Value, class_row: bool) -> Course {
         number: first_text(row, &["courseNumber", "KCH"]),
         name: first_text(row, &["courseName", "KCM", "name"]),
         class_count,
-        category: first_text(row, &["typeName", "courseTypeName", "publicCourseTypeName"]),
+        category: course_category(row),
         nature: first_text(row, &["courseNatureName", "KCXZ"]),
         department: first_text(row, &["departmentName", "KKDW"]),
         credit: number_text(row, "credit"),
@@ -1560,7 +1572,7 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
     let course_name = first_text(row, &["courseName", "KCM", "name"]);
     let credit = number_text(row, "credit");
     let campus = first_text(row, &["campusName"]);
-    let category = first_text(row, &["typeName", "courseTypeName"]);
+    let category = course_category(row);
     let nature = first_text(row, &["courseNatureName", "KCXZ"]);
     let department = first_text(row, &["departmentName", "KKDW"]);
     if let Some(classes) = row["tcList"].as_array() {
@@ -1577,7 +1589,7 @@ fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {
                 department: first_text(item, &["departmentName", "KKDW"]).if_empty(&department),
                 credit: credit.clone(),
                 nature: first_text(item, &["courseNatureName", "KCXZ"]).if_empty(&nature),
-                category: first_text(item, &["courseTypeName", "typeName"]).if_empty(&category),
+                category: course_category(item).if_empty(&category),
                 capacity: number_text(item, "classCapacity"),
                 first_volunteer: number_text(item, "numberOfFirstVolunteer"),
                 campus: campus.clone(),

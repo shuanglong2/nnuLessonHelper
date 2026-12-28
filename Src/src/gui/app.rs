@@ -17,7 +17,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::theme;
-use crate::analyse;
 use crate::api::{
     CascadeCatalog, CascadeOption, Course, CourseKind, CoursePage, CourseQuery, MajorOption,
     School, Session, TeachingClass, TimetableSlot, UnsuccessfulItem, VolunteerItem, course_matches,
@@ -152,7 +151,6 @@ pub(crate) enum Nav {
     Personal(PersonalPage),
     Rush,
     Watch,
-    Analyse(AnalysePage),
     Settings,
 }
 
@@ -168,14 +166,6 @@ enum PersonalPage {
     Selected,
     Unsuccessful,
     Timetable,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AnalysePage {
-    Timetable,
-    Preselect,
-    Plan,
-    Study,
 }
 
 #[derive(Clone)]
@@ -215,17 +205,6 @@ impl PersonalPage {
             Self::Selected => "已选",
             Self::Unsuccessful => "落选",
             Self::Timetable => "课表",
-        }
-    }
-}
-
-impl AnalysePage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Timetable => "课表分析",
-            Self::Preselect => "预选分析",
-            Self::Plan => "方案分析",
-            Self::Study => "学业分析",
         }
     }
 }
@@ -618,7 +597,7 @@ impl AppView {
                     store::put_json(&cache_key, &courses);
                     store::put_json(
                         &format!(
-                            "selected:{}:{}",
+                            "selected:v2:{}:{}",
                             session.student.number, session.student.batch_code
                         ),
                         &selected,
@@ -821,7 +800,7 @@ impl AppView {
             return;
         };
         if let Some(cached) = store::get_json::<Vec<VolunteerItem>>(&format!(
-            "selected:{}:{}",
+            "selected:v2:{}:{}",
             session.student.number, session.student.batch_code
         )) {
             self.selected = cached;
@@ -838,7 +817,7 @@ impl AppView {
                     if let Some(session) = &this.session {
                         store::put_json(
                             &format!(
-                                "selected:{}:{}",
+                                "selected:v2:{}:{}",
                                 session.student.number, session.student.batch_code
                             ),
                             &this.selected,
@@ -1105,8 +1084,8 @@ impl AppView {
                             entity.clone(),
                         ))
                         .child(
-                            SidebarMenuItem::new("手动")
-                                .id("manual")
+                            SidebarMenuItem::new("课程")
+                                .id("course")
                                 .icon(IconName::BookOpen)
                                 .default_open(true)
                                 .active(matches!(self.nav, Nav::Manual(_)))
@@ -1192,31 +1171,6 @@ impl AppView {
                             Nav::Watch,
                             entity.clone(),
                         ))
-                        .child(
-                            SidebarMenuItem::new("分析")
-                                .id("analyse")
-                                .icon(IconName::ChartPie)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Analyse(_)))
-                                .children(
-                                    [
-                                        AnalysePage::Timetable,
-                                        AnalysePage::Preselect,
-                                        AnalysePage::Plan,
-                                        AnalysePage::Study,
-                                    ]
-                                    .map(|page| {
-                                        self.leaf_item(
-                                            page.label(),
-                                            page.label(),
-                                            IconName::ChartPie,
-                                            self.nav == Nav::Analyse(page),
-                                            Nav::Analyse(page),
-                                            entity.clone(),
-                                        )
-                                    }),
-                                ),
-                        )
                         .child(self.leaf_item(
                             "settings",
                             "高级",
@@ -1276,9 +1230,6 @@ impl AppView {
             Nav::Rush => self.queue_page(store::JobKind::Rush, cx).into_any_element(),
             Nav::Watch => self
                 .queue_page(store::JobKind::Watch, cx)
-                .into_any_element(),
-            Nav::Analyse(page) => self
-                .placeholder_page("分析", page.label(), analyse::note())
                 .into_any_element(),
             Nav::Settings => self.settings_page(cx).into_any_element(),
         }
@@ -1954,7 +1905,7 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child("GUI 负责管理和手动操作, Daemon 负责后台任务")
+                        .child("GUI 负责管理和课程操作, Daemon 负责后台任务")
                         .child(format!("凭据: {}", paths::cred_path().display()))
                         .child(format!("缓存: {}", store::db_path().display()))
                         .child(store::note())
@@ -1991,33 +1942,6 @@ impl AppView {
                                 ),
                         ),
                 ),
-            )
-    }
-
-    fn placeholder_page(
-        &self,
-        group: &'static str,
-        title: &'static str,
-        note: &'static str,
-    ) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!("placeholder-{group}-{title}")))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .p_5()
-            .child(
-                GroupBox::new()
-                    .fill()
-                    .title(format!("{group}  {title}"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(note)
-                            .child(div().text_color(rgb(HINT)).child("这一页先留着占位")),
-                    ),
             )
     }
 
@@ -2316,8 +2240,19 @@ impl AppView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT))
-                                    .child(format!("[{}] {}", course.number, course.name)),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div().text_color(rgb(TEXT)).child(format!(
+                                            "[{}] {}",
+                                            course.number, course.name
+                                        )),
+                                    )
+                                    .when(course.selected, |this| {
+                                        this.child(Tag::success().child("已选"))
+                                    }),
                             )
                             .child(
                                 div()
@@ -2326,22 +2261,31 @@ impl AppView {
                                     .gap_2()
                                     .when(!course.category.is_empty(), |this| {
                                         this.child(
-                                            Tag::info().outline().child(course.category.clone()),
+                                            Tag::info()
+                                                .large()
+                                                .outline()
+                                                .child(course.category.clone()),
                                         )
                                     })
                                     .when(!course.nature.is_empty(), |this| {
                                         this.child(
-                                            Tag::warning().outline().child(course.nature.clone()),
+                                            Tag::warning()
+                                                .large()
+                                                .outline()
+                                                .child(course.nature.clone()),
                                         )
                                     })
                                     .when(!course.department.is_empty(), |this| {
                                         this.child(
-                                            Tag::secondary().child(course.department.clone()),
+                                            Tag::secondary()
+                                                .large()
+                                                .child(course.department.clone()),
                                         )
                                     })
                                     .when(!course.credit.is_empty(), |this| {
                                         this.child(
                                             Tag::secondary()
+                                                .large()
                                                 .outline()
                                                 .child(format!("学分 {}", course.credit)),
                                         )
@@ -2349,22 +2293,12 @@ impl AppView {
                                     .when(!course.class_count.is_empty(), |this| {
                                         this.child(
                                             Tag::secondary()
+                                                .large()
                                                 .outline()
                                                 .child(format!("班级 {}", course.class_count)),
                                         )
-                                    })
-                                    .when(course.selected, |this| {
-                                        this.child(Tag::success().child("已选"))
                                     }),
-                            )
-                            .when(!course.classes.is_empty(), |this| {
-                                let class = &course.classes[0];
-                                this.child(div().text_color(rgb(TEXT)).child(format!(
-                                    "{}  {}",
-                                    empty_dash(&class.teacher),
-                                    empty_dash(&class.place)
-                                )))
-                            }),
+                            ),
                     ),
             )
     }
@@ -2811,7 +2745,7 @@ fn take_bracket(input: &str) -> Option<(&str, &str)> {
 
 fn course_cache_key(student: &str, batch: &str, query: &CourseQuery) -> String {
     format!(
-        "courses:{student}:{batch}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "courses:v2:{student}:{batch}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         query.kind.code(),
         query.page,
         query.keyword,
