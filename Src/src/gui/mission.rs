@@ -65,7 +65,8 @@ impl AppView {
                 cx.notify();
             })
             .ok();
-            this.update(cx, |this, cx| this.refresh_queue_async(cx)).ok();
+            this.update(cx, |this, cx| this.refresh_queue_async(cx))
+                .ok();
         })
         .detach();
     }
@@ -74,13 +75,15 @@ impl AppView {
         self.status = "正在关闭 Daemon".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_spawn(async move { rush::stop_daemon() }).await;
+            cx.background_spawn(async move { rush::stop_daemon() })
+                .await;
             this.update(cx, |this, cx| {
                 this.status = "已关闭 Daemon".into();
                 cx.notify();
             })
             .ok();
-            this.update(cx, |this, cx| this.refresh_queue_async(cx)).ok();
+            this.update(cx, |this, cx| this.refresh_queue_async(cx))
+                .ok();
         })
         .detach();
     }
