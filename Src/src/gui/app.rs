@@ -8,9 +8,7 @@ use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::sidebar::{
-    Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
-};
+use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, IndexPath, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,7 +17,7 @@ use gpui_kit::*;
 use super::theme;
 use crate::api::{
     CascadeCatalog, CascadeOption, Course, CourseKind, CoursePage, CourseQuery, MajorOption,
-    Session, TeachingClass, TimetableSlot, UnsuccessfulItem, VolunteerItem, course_matches,
+    Session, TeachingClass, TimetableSlot, VolunteerItem, course_matches,
 };
 use crate::auth;
 use crate::health::Health;
@@ -27,10 +25,9 @@ use crate::ipc::Snapshot;
 use crate::kernel;
 use crate::link;
 use crate::paths;
-use crate::phase::{self, SelectPhase};
+use crate::phase::SelectPhase;
 use crate::rush;
 use crate::store;
-use crate::watch;
 
 pub(crate) const BG: u32 = 0x282a36;
 pub(crate) const LINE: u32 = 0x44475a;
@@ -80,8 +77,6 @@ pub(crate) struct AppView {
     username: Entity<InputState>,
     password: Entity<InputState>,
     search: Entity<InputState>,
-    query_name: Entity<InputState>,
-    query_teacher: Entity<InputState>,
     capacity: FilterSelect,
     conflict: FilterSelect,
     nature: FilterSelect,
@@ -116,15 +111,10 @@ pub(crate) struct AppView {
     course_scroll: ScrollHandle,
     expanded: Option<usize>,
     pub(crate) selected: Vec<VolunteerItem>,
-    unsuccessful: Vec<UnsuccessfulItem>,
     test_choices: Vec<TeachingClass>,
     pub(crate) timetable: Vec<TimetableSlot>,
-    unarranged: Vec<TimetableSlot>,
-    timetable_week: u32,
-    selected_slot: Option<usize>,
     confirm: Option<ConfirmAction>,
     latency_ms: Option<u128>,
-    online_users: String,
     server_health: Health,
     health_refreshing: bool,
     pub(crate) mission: super::mission::MissionUi,
@@ -149,27 +139,10 @@ enum BootEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nav {
-    Home,
     Manual(CourseKind),
-    Query(QueryPage),
-    Personal(PersonalPage),
     Rush,
     Watch,
     Settings,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QueryPage {
-    Name,
-    Teacher,
-    Time,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PersonalPage {
-    Selected,
-    Unsuccessful,
-    Timetable,
 }
 
 #[derive(Clone)]
@@ -185,26 +158,6 @@ enum ConfirmAction {
     },
 }
 
-impl QueryPage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Name => "名称查询",
-            Self::Teacher => "老师查询",
-            Self::Time => "时间查询",
-        }
-    }
-}
-
-impl PersonalPage {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Selected => "已选",
-            Self::Unsuccessful => "落选",
-            Self::Timetable => "课表",
-        }
-    }
-}
-
 impl AppView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = auth::store::load();
@@ -217,8 +170,6 @@ impl AppView {
         });
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("请输入关键字"));
-        let query_name = cx.new(|cx| InputState::new(window, cx).placeholder("课程名称或课号"));
-        let query_teacher = cx.new(|cx| InputState::new(window, cx).placeholder("老师姓名"));
         let capacity = filter_select(capacity_options(), "2", false, window, cx);
         let conflict = filter_select(conflict_options(), "2", false, window, cx);
         let nature = filter_select(nature_options(), "", false, window, cx);
@@ -326,7 +277,6 @@ impl AppView {
                             student: snap.student.clone(),
                         });
                         this.selected = snap.selected;
-                        this.online_users = snap.online;
                         store::put_student(&snap.student);
                     }
                     cx.notify();
@@ -339,8 +289,6 @@ impl AppView {
             username,
             password,
             search,
-            query_name,
-            query_teacher,
             capacity,
             conflict,
             nature,
@@ -368,7 +316,7 @@ impl AppView {
             pending_size: None,
             session: None,
             page: Page::Boot,
-            nav: Nav::Home,
+            nav: Nav::Manual(CourseKind::Recommend),
             kind: CourseKind::Recommend,
             query: CourseQuery {
                 kind: CourseKind::Recommend,
@@ -384,15 +332,10 @@ impl AppView {
             course_scroll: ScrollHandle::new(),
             expanded: None,
             selected: Vec::new(),
-            unsuccessful: Vec::new(),
             test_choices: Vec::new(),
             timetable: Vec::new(),
-            unarranged: Vec::new(),
-            timetable_week: 0,
-            selected_slot: None,
             confirm: None,
             latency_ms: None,
-            online_users: "--".to_string(),
             server_health: Health::unknown(),
             health_refreshing: false,
             mission: super::mission::MissionUi::new(window, cx),
@@ -467,7 +410,7 @@ impl AppView {
                             this.update(cx, |this, cx| {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
-                                this.accept_snapshot(boot.snapshot, 0);
+                                this.accept_snapshot(boot.snapshot, 0, cx);
                                 this.refresh_queue_async(cx);
                                 cx.notify();
                             })
@@ -479,7 +422,7 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.status = err.into();
-                                this.enter_shell();
+                                this.enter_shell(cx);
                                 this.refresh_queue_async(cx);
                                 cx.notify();
                             })
@@ -491,7 +434,7 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.status = err.into();
-                                this.enter_shell();
+                                this.enter_shell(cx);
                                 this.refresh_queue_async(cx);
                                 cx.notify();
                             })
@@ -511,7 +454,7 @@ impl AppView {
         .detach();
     }
 
-    fn accept_snapshot(&mut self, snapshot: Snapshot, latency: u128) {
+    fn accept_snapshot(&mut self, snapshot: Snapshot, latency: u128, cx: &mut Context<Self>) {
         let session = Session {
             token: String::new(),
             student: snapshot.student,
@@ -521,15 +464,14 @@ impl AppView {
         store::put_student(&session.student);
         self.session = Some(session);
         self.selected = snapshot.selected;
-        self.online_users = snapshot.online;
         if latency > 0 {
             self.latency_ms = Some(latency);
         }
         store::put_selected(&self.selected);
-        self.enter_shell();
+        self.enter_shell(cx);
     }
 
-    fn enter_shell(&mut self) {
+    fn enter_shell(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none()
             && let Some(student) = store::cached_student()
         {
@@ -539,9 +481,9 @@ impl AppView {
             });
             self.selected = store::cached_selected();
         }
-        self.nav = Nav::Home;
         self.page = Page::Shell;
         self.pending_size = Some(size(px(1480.), px(900.)));
+        self.open_nav(Nav::Manual(CourseKind::Recommend), cx);
     }
 
     fn login(&mut self, cx: &mut Context<Self>) {
@@ -574,7 +516,7 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok((snapshot, latency)) => {
-                        this.accept_snapshot(snapshot, latency);
+                        this.accept_snapshot(snapshot, latency, cx);
                         this.refresh_queue_async(cx);
                     }
                     Err(err) => this.status = err.into(),
@@ -601,30 +543,12 @@ impl AppView {
                 self.ensure_cascade(cx);
                 self.reload_courses(cx);
             }
-            Nav::Query(page) => {
-                self.kind = CourseKind::School;
-                self.query.kind = CourseKind::School;
-                self.query.page = 0;
-                self.reset_manual_filters();
-                self.apply_query_mode(page, cx);
-                self.reload_courses(cx);
-            }
-            Nav::Personal(PersonalPage::Unsuccessful) => {
-                self.load_unsuccessful(cx);
-                cx.notify();
-            }
-            Nav::Personal(PersonalPage::Selected) => {
-                self.reload_selected(cx);
-            }
-            Nav::Personal(PersonalPage::Timetable) => {
-                self.load_timetable(cx);
-            }
             Nav::Rush | Nav::Watch => {
                 self.refresh_queue_async(cx);
                 self.reload_selected(cx);
                 self.load_timetable(cx);
             }
-            Nav::Home | Nav::Settings => {
+            Nav::Settings => {
                 self.refresh_queue_async(cx);
                 cx.notify();
             }
@@ -783,65 +707,28 @@ impl AppView {
         }
     }
 
-    fn apply_query_mode(&mut self, page: QueryPage, cx: &mut Context<Self>) {
-        self.query.keyword.clear();
-        self.query.teacher.clear();
-        match page {
-            QueryPage::Name => {
-                self.query.weekday.clear();
-                self.query.section.clear();
-                self.query.week = 0;
-                self.query.keyword = self.query_name.read(cx).value().to_string();
-            }
-            QueryPage::Teacher => {
-                self.query.weekday.clear();
-                self.query.section.clear();
-                self.query.week = 0;
-                self.query.teacher = self.query_teacher.read(cx).value().to_string();
-            }
-            QueryPage::Time => {}
-        }
-    }
-
-    fn run_time_query(&mut self, cx: &mut Context<Self>) {
-        self.apply_query_mode(QueryPage::Time, cx);
-        self.reload_courses(cx);
-    }
-
     fn load_timetable(&mut self, cx: &mut Context<Self>) {
         let cached = store::cached_timetable();
         if !cached.is_empty() {
             self.timetable = cached;
         }
-        let unarranged = store::cached_unarranged();
-        if !unarranged.is_empty() {
-            self.unarranged = unarranged;
-        }
         self.busy = true;
-        self.status = "正在加载课表...".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let mut slots = link::timetable()?;
-                    let unarranged = link::unarranged().unwrap_or_default();
                     let selected = link::selected().unwrap_or_default();
                     fill_slot_details(&mut slots, &selected);
                     store::put_timetable(&slots);
-                    store::put_unarranged(&unarranged);
-                    Ok::<_, String>((slots, unarranged, selected))
+                    Ok::<_, String>((slots, selected))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                match result {
-                    Ok((slots, unarranged, selected)) => {
-                        this.timetable = slots;
-                        this.unarranged = unarranged;
-                        this.selected = selected;
-                        this.status = format!("课表  {} 门次", this.timetable.len()).into();
-                    }
-                    Err(err) => this.status = err.into(),
+                if let Ok((slots, selected)) = result {
+                    this.timetable = slots;
+                    this.selected = selected;
                 }
                 cx.notify();
             })
@@ -861,27 +748,6 @@ impl AppView {
                 if let Ok(items) = result {
                     this.selected = items;
                     store::put_selected(&this.selected);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn load_unsuccessful(&mut self, cx: &mut Context<Self>) {
-        let cached = store::cached_unsuccessful();
-        if !cached.is_empty() {
-            self.unsuccessful = cached;
-        }
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { link::unsuccessful() })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Ok(items) = result {
-                    this.unsuccessful = items;
-                    store::put_unsuccessful(&this.unsuccessful);
                 }
                 cx.notify();
             })
@@ -942,20 +808,6 @@ impl AppView {
                 this.reload_courses(cx);
             })
             .ok();
-        })
-        .detach();
-    }
-
-    fn logout(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
-        self.status = "已退出, 仍可查询缓存和编辑监视任务".into();
-        self.enter_shell();
-        cx.notify();
-        cx.spawn(async move |_, cx| {
-            cx.background_spawn(async move {
-                let _ = link::logout();
-            })
-            .await;
         })
         .detach();
     }
@@ -1102,26 +954,12 @@ impl AppView {
 
     fn nav_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let student = self
-            .session
-            .as_ref()
-            .map(|session| format!("{}  {}", session.student.name, session.student.number))
-            .unwrap_or_else(|| "未登录".to_string());
         Sidebar::new("nav")
             .w(px(248.))
             .collapsible(false)
-            .header(SidebarHeader::new().child("选课助手"))
             .child(
                 SidebarGroup::new("导航").child(
                     SidebarMenu::new()
-                        .child(self.leaf_item(
-                            "home",
-                            "主页",
-                            IconName::LayoutDashboard,
-                            self.nav == Nav::Home,
-                            Nav::Home,
-                            entity.clone(),
-                        ))
                         .child(
                             SidebarMenuItem::new("课程")
                                 .id("course")
@@ -1147,51 +985,6 @@ impl AppView {
                                                 entity.clone(),
                                             )
                                         }),
-                                ),
-                        )
-                        .child(
-                            SidebarMenuItem::new("查询")
-                                .id("query")
-                                .icon(IconName::Search)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Query(_)))
-                                .children(
-                                    [QueryPage::Name, QueryPage::Teacher, QueryPage::Time].map(
-                                        |page| {
-                                            self.leaf_item(
-                                                page.label(),
-                                                page.label(),
-                                                IconName::Search,
-                                                self.nav == Nav::Query(page),
-                                                Nav::Query(page),
-                                                entity.clone(),
-                                            )
-                                        },
-                                    ),
-                                ),
-                        )
-                        .child(
-                            SidebarMenuItem::new("个人")
-                                .id("personal")
-                                .icon(IconName::User)
-                                .default_open(true)
-                                .active(matches!(self.nav, Nav::Personal(_)))
-                                .children(
-                                    [
-                                        PersonalPage::Selected,
-                                        PersonalPage::Unsuccessful,
-                                        PersonalPage::Timetable,
-                                    ]
-                                    .map(|page| {
-                                        self.leaf_item(
-                                            page.label(),
-                                            page.label(),
-                                            IconName::CircleUser,
-                                            self.nav == Nav::Personal(page),
-                                            Nav::Personal(page),
-                                            entity.clone(),
-                                        )
-                                    }),
                                 ),
                         )
                         .child(self.leaf_item(
@@ -1220,28 +1013,6 @@ impl AppView {
                         )),
                 ),
             )
-            .footer(
-                SidebarFooter::new().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(div().text_color(rgb(HINT)).child(student))
-                        .child(if self.server_health.logged_in {
-                            Button::new("logout")
-                                .ghost()
-                                .small()
-                                .label("退出登录")
-                                .on_click(cx.listener(|this, _, _, cx| this.logout(cx)))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_color(rgb(HINT))
-                                .child("未登录, 可在主页登录")
-                                .into_any_element()
-                        }),
-                ),
-            )
     }
 
     fn leaf_item(
@@ -1264,14 +1035,7 @@ impl AppView {
 
     fn main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.nav {
-            Nav::Home => self.home_page(cx).into_any_element(),
             Nav::Manual(_) => self.course_board(cx, true).into_any_element(),
-            Nav::Query(page) => self.query_page(page, cx).into_any_element(),
-            Nav::Personal(PersonalPage::Selected) => self.selected_page(cx).into_any_element(),
-            Nav::Personal(PersonalPage::Unsuccessful) => {
-                self.unsuccessful_page().into_any_element()
-            }
-            Nav::Personal(PersonalPage::Timetable) => self.timetable_page(cx).into_any_element(),
             Nav::Rush => self.queue_page(store::JobKind::Rush, cx).into_any_element(),
             Nav::Watch => self
                 .queue_page(store::JobKind::Watch, cx)
@@ -1280,120 +1044,41 @@ impl AppView {
         }
     }
 
-    fn home_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let latency = self
-            .latency_ms
-            .map(|value| format!("{value} ms"))
-            .unwrap_or_else(|| "--".to_string());
-        let queue = self
-            .mission
-            .jobs
-            .iter()
-            .filter(|job| job.status.active())
-            .count()
-            .to_string();
-        let paused = self
-            .mission
-            .jobs
-            .iter()
-            .filter(|job| job.status == store::JobStatus::Paused)
-            .count()
-            .to_string();
-        let daemon_running = self.mission.daemon_running;
+    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut page = div()
-            .id("home-page")
+            .id("settings-page")
             .flex()
             .flex_col()
             .flex_1()
-            .min_h_0()
             .p_5()
-            .gap_4()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(metric_card("执行列队", &queue, PURPLE))
-                    .child(metric_card("待启动", &paused, ORANGE))
-                    .child(metric_card("延迟", &latency, CYAN))
-                    .child(metric_card("时间", &clock_label(), ORANGE))
-                    .child(metric_card("人数", &self.online_users, GREEN)),
-            );
+            .gap_3()
+            .overflow_y_scroll();
         if !self.server_health.logged_in {
             page = page.child(self.login_card(cx));
         }
-        if let Some(session) = &self.session {
-            let student = &session.student;
-            let phase = SelectPhase::of(student);
-            page = page.child(
-                GroupBox::new().fill().title("当前轮次").child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(format!("{}  {}", student.name, student.number))
-                        .child(student.college.clone())
-                        .child(student.department.clone())
-                        .child(if student.batch_name.trim().is_empty() {
-                            self.server_health.batch_name.clone()
-                        } else {
-                            student.batch_name.clone()
-                        })
-                        .when(!student.begin_time.is_empty(), |this| {
-                            this.child(format!("开放 {}", student.begin_time))
-                        })
-                        .when(!student.end_time.is_empty(), |this| {
-                            this.child(format!("结束 {}", student.end_time))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(Tag::primary().child(phase.label()))
-                                .child(if !self.server_health.online {
-                                    Tag::warning().child("服务器离线, 显示缓存轮次")
-                                } else if phase::batch_started(student) {
-                                    Tag::success().child("已开放")
-                                } else if student.can_select {
-                                    Tag::warning().child("未到开放时间")
-                                } else {
-                                    Tag::warning().child("不可选")
-                                }),
-                        )
-                        .child(div().text_color(rgb(HINT)).child(phase.hint()))
-                        .child(format!(
-                            "{}  {}",
-                            phase.selected_label(),
-                            phase::selected_count(&self.selected)
-                        )),
-                ),
-            );
-        }
         page.child(
-            GroupBox::new().fill().title("后台 Daemon").child(
+            GroupBox::new().fill().title("高级").child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(if daemon_running {
-                                Tag::success().child("正在运行")
-                            } else {
-                                Tag::warning().child("未运行")
-                            })
-                            .child(div().text_color(rgb(HINT)).child(
-                                "启动 Helper 时会拉起 Daemon 和 OCR. 这里可以关闭或重新启动",
-                            )),
-                    )
+                    .gap_2()
+                    .child("Helper 负责界面和规划, Daemon 负责登录、查询和执行")
+                    .child(format!("运行目录: {}", paths::exe_dir().display()))
+                    .child(format!("缓存: {}", store::db_path().display()))
+                    .child(store::note())
+                    .child("抢课任务只在 Daemon 内存中, 关闭 Helper 后丢失. 监视任务保存在 Cache.db")
+                    .child(kernel::note())
+                    .child(if self.mission.daemon_running {
+                        "Daemon 正在运行"
+                    } else {
+                        "Daemon 未运行"
+                    })
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("home-daemon-start")
+                                Button::new("settings-daemon-start")
                                     .primary()
                                     .label("启动 Daemon")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1401,592 +1086,15 @@ impl AppView {
                                     })),
                             )
                             .child(
-                                Button::new("home-daemon-stop")
-                                    .label("关闭 Daemon")
+                                Button::new("settings-daemon-stop")
+                                    .label("停止 Daemon")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_daemon_async(cx);
                                     })),
                             ),
-                    )
-                    .child(div().text_color(rgb(HINT)).child(kernel::note()))
-                    .child(div().text_color(rgb(HINT)).child(rush::note()))
-                    .child(div().text_color(rgb(HINT)).child(watch::note())),
+                    ),
             ),
         )
-        .child(div().text_color(rgb(HINT)).child(self.status.clone()))
-    }
-
-    fn query_page(&self, page: QueryPage, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.query_bar(page, cx))
-            .child(self.course_board_body(cx, false))
-    }
-
-    fn query_bar(&self, page: QueryPage, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = div()
-            .px_5()
-            .py_3()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2();
-        match page {
-            QueryPage::Name => {
-                bar = bar
-                    .child(div().w(px(280.)).child(Input::new(&self.query_name)))
-                    .child(
-                        Button::new("query-name")
-                            .primary()
-                            .label("按名称查询")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_query_mode(QueryPage::Name, cx);
-                                this.reload_courses(cx);
-                            })),
-                    );
-            }
-            QueryPage::Teacher => {
-                bar = bar
-                    .child(div().w(px(280.)).child(Input::new(&self.query_teacher)))
-                    .child(
-                        Button::new("query-teacher")
-                            .primary()
-                            .label("按老师查询")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_query_mode(QueryPage::Teacher, cx);
-                                this.reload_courses(cx);
-                            })),
-                    );
-            }
-            QueryPage::Time => {
-                bar = bar.child(self.time_filters(cx));
-            }
-        }
-        bar
-    }
-
-    fn time_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let term = self
-            .session
-            .as_ref()
-            .map(|session| session.student.term_label.clone())
-            .unwrap_or_else(|| "当前学期".to_string());
-        let summary = time_summary(&self.query);
-        let mut weeks = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(self.time_chip(
-                "time-week-all",
-                "全部",
-                self.query.week == 0,
-                cx,
-                |this, cx| {
-                    this.query.week = 0;
-                    this.run_time_query(cx);
-                },
-            ));
-        for week in 1..=18 {
-            weeks = weeks.child(self.time_chip(
-                SharedString::from(format!("time-week-{week}")),
-                format!("{week}"),
-                self.query.week == week,
-                cx,
-                move |this, cx| {
-                    this.query.week = week;
-                    this.run_time_query(cx);
-                },
-            ));
-        }
-        let mut days = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(self.time_chip(
-                "time-day-all",
-                "全部",
-                self.query.weekday.is_empty(),
-                cx,
-                |this, cx| {
-                    this.query.weekday.clear();
-                    this.run_time_query(cx);
-                },
-            ));
-        for (index, day) in [
-            "星期一",
-            "星期二",
-            "星期三",
-            "星期四",
-            "星期五",
-            "星期六",
-            "星期日",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = self.query.weekday == day;
-            days = days.child(self.time_chip(
-                SharedString::from(format!("time-day-{index}")),
-                day,
-                selected,
-                cx,
-                move |this, cx| {
-                    this.query.weekday = if this.query.weekday == day {
-                        String::new()
-                    } else {
-                        day.to_string()
-                    };
-                    this.run_time_query(cx);
-                },
-            ));
-        }
-        let mut sections = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(self.time_chip(
-                "time-section-all",
-                "全部",
-                self.query.section.is_empty(),
-                cx,
-                |this, cx| {
-                    this.query.section.clear();
-                    this.run_time_query(cx);
-                },
-            ));
-        for section in 1..=12 {
-            let value = section.to_string();
-            let selected = self.query.section == value;
-            sections = sections.child(self.time_chip(
-                SharedString::from(format!("time-section-{section}")),
-                format!("{section}"),
-                selected,
-                cx,
-                move |this, cx| {
-                    this.query.section = if this.query.section == value {
-                        String::new()
-                    } else {
-                        value.clone()
-                    };
-                    this.run_time_query(cx);
-                },
-            ));
-        }
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Tag::info().child(term))
-                    .child(div().text_color(rgb(HINT)).child(summary)),
-            )
-            .child(filter_row("上课周", weeks))
-            .child(filter_row("星期", days))
-            .child(filter_row("节次", sections))
-    }
-
-    fn time_chip(
-        &self,
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
-        active: bool,
-        cx: &mut Context<Self>,
-        change: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let id = id.into();
-        let label = label.into();
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(if active { PURPLE } else { LINE }))
-            .text_color(rgb(if active { BG } else { TEXT }))
-            .cursor_pointer()
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                change(this, cx);
-            }))
-    }
-
-    fn selected_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("selected-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p_5()
-            .gap_3()
-            .overflow_y_scroll();
-        if self.selected.is_empty() {
-            list = list.child(empty_card("暂无已选课程"));
-        } else {
-            for item in &self.selected {
-                let class_id = item.teaching_class_id.clone();
-                list = list.child(
-                    GroupBox::new().fill().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div().text_color(rgb(TEXT)).child(format!(
-                                    "[{}] {}",
-                                    item.course_number, item.course_name
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .when(!item.course_index.is_empty(), |this| {
-                                        this.child(
-                                            Tag::secondary()
-                                                .child(format!("课序号 {}", item.course_index)),
-                                        )
-                                    })
-                                    .when(
-                                        self.phase() == SelectPhase::Preselect
-                                            && !item.volunteer.is_empty(),
-                                        |this| {
-                                            this.child(
-                                                Tag::info()
-                                                    .child(format!("第 {} 志愿", item.volunteer)),
-                                            )
-                                        },
-                                    )
-                                    .when(item.is_test, |this| {
-                                        this.child(Tag::secondary().child("实验班"))
-                                    })
-                                    .when(!item.category.is_empty(), |this| {
-                                        this.child(
-                                            Tag::info().outline().child(item.category.clone()),
-                                        )
-                                    })
-                                    .when(!item.nature.is_empty(), |this| {
-                                        this.child(
-                                            Tag::warning().outline().child(item.nature.clone()),
-                                        )
-                                    })
-                                    .when(!item.credit.is_empty(), |this| {
-                                        this.child(
-                                            Tag::secondary().child(format!("学分 {}", item.credit)),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_color(rgb(TEXT)).child(format!(
-                                "{}  {}",
-                                empty_dash(&item.teacher),
-                                empty_dash(&item.department)
-                            )))
-                            .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.place)))
-                            .when(!item.capacity.is_empty(), |this| {
-                                this.child(div().text_color(rgb(HINT)).child(
-                                    if self.phase() == SelectPhase::Direct {
-                                        format!("课容量 {}", empty_dash(&item.capacity))
-                                    } else {
-                                        format!(
-                                            "课容量 {}    第一志愿 {}",
-                                            empty_dash(&item.capacity),
-                                            empty_dash(&item.first_volunteer)
-                                        )
-                                    },
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_color(rgb(HINT))
-                                    .child(format!("教学班编号 {}", empty_dash(&class_id))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "copy-{}",
-                                            item.teaching_class_id
-                                        )))
-                                        .ghost()
-                                        .small()
-                                        .label("复制编号")
-                                        .on_click(
-                                            cx.listener({
-                                                let class_id = class_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.copy_text(class_id.clone(), cx)
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                    .when(!class_id.is_empty() && !item.is_test, |this| {
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "drop-{}",
-                                                class_id
-                                            )))
-                                            .label(self.phase().drop_label())
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener({
-                                                let class_id = class_id.clone();
-                                                let title = item.course_name.clone();
-                                                move |this, _, _, cx| {
-                                                    this.confirm = Some(ConfirmAction::Delete {
-                                                        class_id: class_id.clone(),
-                                                        title: title.clone(),
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        )
-                                    }),
-                            ),
-                    ),
-                );
-            }
-        }
-        list
-    }
-
-    fn unsuccessful_page(&self) -> impl IntoElement {
-        let mut list = div()
-            .id("unsuccessful-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p_5()
-            .gap_3()
-            .overflow_y_scroll();
-        if self.unsuccessful.is_empty() {
-            list = list.child(empty_card("无落选课程"));
-        } else {
-            for item in &self.unsuccessful {
-                list = list.child(
-                    GroupBox::new().outline().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_color(rgb(TEXT)).child(
-                                if item.course_index.is_empty() {
-                                    item.course_name.clone()
-                                } else {
-                                    format!("{}  [{}]", item.course_name, item.course_index)
-                                },
-                            ))
-                            .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.teacher)))
-                            .when(!item.date.is_empty(), |this| {
-                                this.child(div().text_color(rgb(HINT)).child(item.date.clone()))
-                            })
-                            .when(!item.result.is_empty(), |this| {
-                                this.child(div().text_color(rgb(ORANGE)).child(item.result.clone()))
-                            })
-                            .when(!item.teaching_class_id.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .text_color(rgb(HINT))
-                                        .child(format!("教学班编号 {}", item.teaching_class_id)),
-                                )
-                            }),
-                    ),
-                );
-            }
-        }
-        list
-    }
-
-    fn timetable_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_section = self
-            .timetable
-            .iter()
-            .map(|slot| slot.end_section)
-            .max()
-            .unwrap_or(12)
-            .max(12);
-        let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
-        let mut weeks = div().flex().flex_wrap().gap_2().child(self.time_chip(
-            "table-week-all",
-            "全部周",
-            self.timetable_week == 0,
-            cx,
-            |this, cx| {
-                this.timetable_week = 0;
-                cx.notify();
-            },
-        ));
-        for week in 1..=18 {
-            weeks = weeks.child(self.time_chip(
-                SharedString::from(format!("table-week-{week}")),
-                format!("{week}周"),
-                self.timetable_week == week,
-                cx,
-                move |this, cx| {
-                    this.timetable_week = week;
-                    cx.notify();
-                },
-            ));
-        }
-        let mut grid = div().flex().gap_2().child(
-            div()
-                .w(px(56.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().h(px(28.)).child("节次"))
-                .children((1..=max_section).map(|section| {
-                    div()
-                        .h(px(54.))
-                        .text_color(rgb(HINT))
-                        .child(format!("{section}"))
-                })),
-        );
-        for (day_index, day) in days.iter().enumerate() {
-            let day_no = (day_index + 1) as u32;
-            let mut col = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().h(px(28.)).text_color(rgb(TEXT)).child(*day));
-            let mut section = 1;
-            while section <= max_section {
-                if let Some((slot_index, slot)) = self.slot_at(day_no, section) {
-                    let span =
-                        (slot.end_section.max(slot.begin_section) - slot.begin_section + 1).max(1);
-                    let color = slot_color(slot_index);
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("slot-{slot_index}")))
-                            .h(px(54. * span as f32 + 4. * (span.saturating_sub(1)) as f32))
-                            .p_1()
-                            .rounded_md()
-                            .bg(rgb(LINE))
-                            .border_l_2()
-                            .border_color(rgb(color))
-                            .cursor_pointer()
-                            .overflow_hidden()
-                            .child(div().text_color(rgb(TEXT)).child(slot.course_name.clone()))
-                            .child(div().text_color(rgb(HINT)).child(empty_dash(&slot.place)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_slot = Some(slot_index);
-                                cx.notify();
-                            })),
-                    );
-                    section += span;
-                } else {
-                    col = col.child(div().h(px(54.)).rounded_md().bg(rgb(0x21222c)));
-                    section += 1;
-                }
-            }
-            grid = grid.child(col);
-        }
-        let mut page = div()
-            .id("timetable-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p_5()
-            .gap_3()
-            .overflow_y_scroll()
-            .child(
-                div().text_color(rgb(HINT)).child(
-                    self.session
-                        .as_ref()
-                        .map(|session| session.student.term_label.clone())
-                        .unwrap_or_else(|| "课表".to_string()),
-                ),
-            )
-            .child(weeks)
-            .child(grid);
-        if let Some(index) = self.selected_slot
-            && let Some(slot) = self.timetable.get(index)
-        {
-            page = page.child(slot_detail(slot));
-        }
-        if !self.unarranged.is_empty() {
-            page = page.child(div().text_color(rgb(HINT)).child("未安排时间课程"));
-            for slot in &self.unarranged {
-                page = page.child(slot_detail(slot));
-            }
-        } else if self.timetable.is_empty() && !self.busy {
-            page = page.child(empty_card("暂无课表数据"));
-        }
-        page.child(div().text_color(rgb(HINT)).child(self.status.clone()))
-    }
-
-    fn slot_at(&self, day: u32, section: u32) -> Option<(usize, &TimetableSlot)> {
-        self.timetable.iter().enumerate().find(|(_, slot)| {
-            slot.day == day
-                && slot.begin_section == section
-                && slot_has_week(slot, self.timetable_week)
-        })
-    }
-
-    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("settings-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .p_5()
-            .gap_3()
-            .child(
-                GroupBox::new().fill().title("高级").child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child("Helper 负责界面和规划, Daemon 负责登录、查询和执行")
-                        .child(format!("运行目录: {}", paths::exe_dir().display()))
-                        .child(format!("缓存: {}", store::db_path().display()))
-                        .child(store::note())
-                        .child("抢课任务只在 Daemon 内存中, 关闭 Helper 后丢失. 监视任务保存在 Cache.db")
-                        .child(kernel::note())
-                        .child(if self.mission.daemon_running {
-                            "Daemon 正在运行"
-                        } else {
-                            "Daemon 未运行"
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("settings-daemon-start")
-                                        .primary()
-                                        .label("启动 Daemon")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_daemon_async(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("settings-daemon-stop")
-                                        .label("停止 Daemon")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.stop_daemon_async(cx);
-                                        })),
-                                ),
-                        ),
-                ),
-            )
     }
 
     fn course_board(&self, cx: &mut Context<Self>, operable: bool) -> impl IntoElement {
@@ -2676,7 +1784,17 @@ impl Render for AppView {
             Page::Boot => self.boot_page().into_any_element(),
             Page::Shell => self.shell(cx).into_any_element(),
         };
-        let server = self.server_health.label();
+        let name = self
+            .session
+            .as_ref()
+            .map(|session| session.student.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "--".to_string());
+        let server = if self.server_health.online {
+            "在线"
+        } else {
+            "离线"
+        };
         let latency = self
             .latency_ms
             .map(|value| format!("{value} ms"))
@@ -2699,8 +1817,10 @@ impl Render for AppView {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .child(div().text_color(rgb(TEXT)).child(name))
+                        .child(div().text_color(rgb(HINT)).child(clock_label()))
                         .child(div().text_color(rgb(server_color)).child(server))
-                        .child(div().text_color(rgb(CYAN)).child(format!("延迟 {latency}"))),
+                        .child(div().text_color(rgb(CYAN)).child(latency)),
                 ),
             )
             .child(body)
@@ -2734,22 +1854,6 @@ pub fn run() {
         })
         .detach_and_log_err(cx);
     });
-}
-
-fn metric_card(label: &'static str, value: &str, color: u32) -> impl IntoElement {
-    GroupBox::new().fill().w(px(180.)).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().text_color(rgb(HINT)).child(label))
-            .child(
-                div()
-                    .text_xl()
-                    .text_color(rgb(color))
-                    .child(value.to_string()),
-            ),
-    )
 }
 
 fn conflict_list(desc: &str) -> impl IntoElement {
@@ -2824,100 +1928,6 @@ fn fill_slot_details(slots: &mut [TimetableSlot], selected: &[VolunteerItem]) {
             }
         }
     }
-}
-
-fn slot_has_week(slot: &TimetableSlot, week: u32) -> bool {
-    if week == 0 {
-        return true;
-    }
-    let index = week.saturating_sub(1) as usize;
-    slot.week
-        .chars()
-        .nth(index)
-        .map(|flag| flag == '1')
-        .unwrap_or(true)
-}
-
-fn slot_color(index: usize) -> u32 {
-    const COLORS: [u32; 5] = [PURPLE, CYAN, GREEN, ORANGE, 0xff79c6];
-    COLORS[index % COLORS.len()]
-}
-
-fn slot_detail(slot: &TimetableSlot) -> impl IntoElement {
-    GroupBox::new().fill().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(rgb(TEXT))
-                    .child(format!("[{}] {}", slot.course_number, slot.course_name)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .when(!slot.course_index.is_empty(), |this| {
-                        this.child(Tag::secondary().child(format!("课序号 {}", slot.course_index)))
-                    })
-                    .when(!slot.week_name.is_empty(), |this| {
-                        this.child(Tag::info().child(slot.week_name.clone()))
-                    })
-                    .when(slot.begin_section > 0, |this| {
-                        this.child(
-                            Tag::warning()
-                                .outline()
-                                .child(format!("{}-{}节", slot.begin_section, slot.end_section)),
-                        )
-                    }),
-            )
-            .child(div().text_color(rgb(TEXT)).child(format!(
-                "{}  {}",
-                empty_dash(&slot.teacher),
-                empty_dash(&slot.place)
-            )))
-            .when(!slot.start_time.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_color(rgb(HINT))
-                        .child(format!("{} - {}", slot.start_time, slot.end_time)),
-                )
-            })
-            .child(div().text_color(rgb(HINT)).child(format!(
-                "教学班编号 {}",
-                empty_dash(&slot.teaching_class_id)
-            ))),
-    )
-}
-
-fn filter_row(label: &'static str, chips: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .items_start()
-        .gap_3()
-        .child(div().w(px(56.)).pt_1().text_color(rgb(HINT)).child(label))
-        .child(div().flex_1().min_w_0().child(chips))
-}
-
-fn time_summary(query: &CourseQuery) -> String {
-    let week = if query.week == 0 {
-        "全部周".to_string()
-    } else {
-        format!("第{}周", query.week)
-    };
-    let day = if query.weekday.is_empty() {
-        "全部星期".to_string()
-    } else {
-        query.weekday.clone()
-    };
-    let section = if query.section.is_empty() {
-        "全部节次".to_string()
-    } else {
-        format!("第{}节", query.section)
-    };
-    format!("{week}  {day}  {section}")
 }
 
 fn empty_dash(value: &str) -> String {

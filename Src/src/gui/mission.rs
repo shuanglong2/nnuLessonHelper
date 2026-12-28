@@ -136,7 +136,7 @@ impl AppView {
                                 if self.mission.daemon_running {
                                     "后台正在运行. 新任务入队后是暂停, 在卡片上启动才会执行"
                                 } else {
-                                    "后台未运行. 任务可在这里管理, Daemon 请到主页启动"
+                                    "后台未运行. 任务可在这里管理, Daemon 请到高级启动"
                                 },
                             ))
                             .child(
@@ -322,7 +322,7 @@ impl AppView {
                 this.child(
                     div()
                         .text_color(rgb(HINT))
-                        .child("任务已启动, 但后台未运行, 请到主页启动 Daemon"),
+                        .child("任务已启动, 但后台未运行, 请到高级启动 Daemon"),
                 )
             })
             .child(
@@ -348,7 +348,7 @@ impl AppView {
                                             if this.mission.daemon_running {
                                                 "任务已启动".into()
                                             } else {
-                                                "任务已启动, 请到主页启动 Daemon".into()
+                                                "任务已启动, 请到高级启动 Daemon".into()
                                             }
                                         } else {
                                             "当前状态不能启动".into()
