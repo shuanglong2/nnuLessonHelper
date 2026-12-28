@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::app::{AppView, GREEN, HINT, LINE, RED, TEXT};
+use super::blind::BlindView;
 use super::graph::{SolveOpen, SolveView};
 use super::quick::QuickView;
 use crate::kernel::StepOp;
@@ -157,6 +158,15 @@ impl AppView {
                                             }),
                                         ),
                                     )
+                                    .when(kind == JobKind::Watch, |this| {
+                                        this.child(
+                                            Button::new("queue-blind")
+                                                .label("盲抢")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_blind_window(cx)
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "queue-solve-{}",
@@ -193,7 +203,34 @@ impl AppView {
         let delete_id = id.clone();
         let expand_id = id.clone();
         let mut steps = div().flex().flex_col().gap_1();
-        if job.is_quick() && !job.ops.is_empty() {
+        if job.is_blind() {
+            let label = job
+                .watch
+                .as_ref()
+                .and_then(|spec| spec.blind.as_ref())
+                .map(|item| item.label.clone())
+                .unwrap_or_else(|| "博雅".to_string());
+            steps = steps.child(div().text_color(rgb(HINT)).child(format!(
+                "监视博雅 {label}, 新开放或变空闲且不冲突就选, 满 3 门或 7 学分停止"
+            )));
+            if let Some(blind) = job.watch.as_ref().and_then(|spec| spec.blind.as_ref()) {
+                let mut tags = Vec::new();
+                if blind.allow_untagged {
+                    tags.push("无tag".to_string());
+                }
+                tags.extend(blind.tags.iter().cloned());
+                let tag_text = if tags.is_empty() {
+                    "未勾选标签".to_string()
+                } else {
+                    tags.join(", ")
+                };
+                steps = steps.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child(format!("标签 [{tag_text}]")),
+                );
+            }
+        } else if job.is_quick() && !job.ops.is_empty() {
             for op in &job.ops {
                 let title = match op.op {
                     StepOp::Delete => "退课",
@@ -303,12 +340,16 @@ impl AppView {
                     .child(status_tag(job.status)),
             )
             .child(div().text_color(rgb(HINT)).child(job.message.clone()))
-            .child(div().text_color(rgb(HINT)).child(format!(
-                "目标 [{}]    {}    {} 步",
-                job.plan.target.join(", "),
-                job_time_label(&job),
-                job.plan.steps.len()
-            )))
+            .child(div().text_color(rgb(HINT)).child(if job.is_blind() {
+                job_time_label(&job)
+            } else {
+                format!(
+                    "目标 [{}]    {}    {} 步",
+                    job.plan.target.join(", "),
+                    job_time_label(&job),
+                    job.plan.steps.len()
+                )
+            }))
             .child(steps)
             .when(!job.log.is_empty(), |this| this.child(logs))
             .when(job.status == JobStatus::Running, |this| {
@@ -435,6 +476,15 @@ impl AppView {
             )
     }
 
+    fn open_blind_window(&mut self, cx: &mut Context<Self>) {
+        let host = cx.entity().downgrade();
+        let options = task_window_options("监视  盲抢".to_string(), 560., 620., &mut *cx);
+        gpui_kit::open_window(options, &mut *cx, move |window, cx| {
+            cx.new(|cx| BlindView::new(host, window, cx))
+        })
+        .detach();
+    }
+
     fn open_quick_window(&mut self, kind: JobKind, cx: &mut Context<Self>) {
         let host = cx.entity().downgrade();
         let student = self.session.as_ref().map(|session| session.student.clone());
@@ -493,6 +543,9 @@ fn status_tag(status: JobStatus) -> Tag {
 }
 
 fn job_time_label(job: &Job) -> String {
+    if job.is_blind() {
+        return "盲抢: 平时 5 秒, 整点半点前后 30 秒改为 1 秒".to_string();
+    }
     if job.kind == JobKind::Watch {
         return "监视: 空闲后执行, 平时 5 秒, 整点半点前后 30 秒改为 1 秒".to_string();
     }

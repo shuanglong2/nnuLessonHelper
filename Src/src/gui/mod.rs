@@ -1,4 +1,5 @@
 mod app;
+mod blind;
 mod clip;
 mod graph;
 mod login;

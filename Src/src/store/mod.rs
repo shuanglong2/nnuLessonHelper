@@ -86,6 +86,7 @@ pub enum JobStyle {
     Quick,
     #[default]
     Solve,
+    Blind,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +152,12 @@ pub struct Job {
 impl Job {
     pub fn is_quick(&self) -> bool {
         self.style == JobStyle::Quick || self.name.starts_with("快速")
+    }
+
+    pub fn is_blind(&self) -> bool {
+        self.style == JobStyle::Blind
+            || self.name.starts_with("盲抢")
+            || self.watch.as_ref().is_some_and(|spec| spec.blind.is_some())
     }
 }
 
@@ -247,6 +254,27 @@ pub fn cached_catalog(kind: CourseKind) -> Vec<Course> {
 
 pub fn put_catalog(kind: CourseKind, courses: &[Course]) {
     put_json(&format!("catalog:v1:{}", kind.code()), &courses.to_vec());
+    remember_course_tags(courses.iter().flat_map(|course| course.tags.iter().cloned()));
+}
+
+pub fn cached_course_tags() -> Vec<String> {
+    get_json("course_tags:v1").unwrap_or_default()
+}
+
+pub fn remember_course_tags(tags: impl IntoIterator<Item = String>) {
+    let mut known = cached_course_tags();
+    let mut changed = false;
+    for tag in tags {
+        let tag = tag.trim().to_string();
+        if tag.is_empty() || known.iter().any(|item| item == &tag) {
+            continue;
+        }
+        known.push(tag);
+        changed = true;
+    }
+    if changed {
+        put_json("course_tags:v1", &known);
+    }
 }
 
 pub fn merge_catalog(kind: CourseKind, courses: &[Course]) {
@@ -265,6 +293,7 @@ pub fn merge_catalog(kind: CourseKind, courses: &[Course]) {
         }
     }
     put_catalog(kind, &catalog);
+    remember_course_tags(courses.iter().flat_map(|course| course.tags.iter().cloned()));
 }
 
 pub fn query_catalog(query: &CourseQuery) -> CoursePage {

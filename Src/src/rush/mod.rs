@@ -12,9 +12,11 @@ use crate::kernel::{self, Plan, WatchSpec};
 use crate::paths;
 use crate::store::{self, Job, JobKind, JobOp, JobStatus, JobStyle, OpStatus};
 use crate::sync;
+use crate::watch;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static BLIND_RELOGIN: AtomicBool = AtomicBool::new(false);
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static JOB_STOPS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
 
@@ -49,7 +51,11 @@ pub fn enqueue_job(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let style = if plan.name.starts_with("快速") {
+    let style = if plan.name.starts_with("盲抢")
+        || watch.as_ref().is_some_and(|spec| spec.blind.is_some())
+    {
+        JobStyle::Blind
+    } else if plan.name.starts_with("快速") {
         JobStyle::Quick
     } else {
         JobStyle::Solve
@@ -160,6 +166,12 @@ fn tick(
         if !job.status.active() || job.status == JobStatus::Running || job_running(&job.id) {
             continue;
         }
+        if job.kind == JobKind::Watch && job.is_blind() {
+            if tick_blind(school, session, clock, watch_clock, &mut job) {
+                return true;
+            }
+            continue;
+        }
         if !job.plan.success {
             job.status = JobStatus::Failed;
             job.message = if job.plan.error.is_empty() {
@@ -254,6 +266,49 @@ fn tick(
         }
         spawn_watch_job(job, school.clone(), session.clone());
     }
+    false
+}
+
+fn tick_blind(
+    school: &School,
+    session: &Session,
+    clock: &SchoolClock,
+    watch_clock: &mut HashMap<String, u128>,
+    job: &mut Job,
+) -> bool {
+    if BLIND_RELOGIN.swap(false, Ordering::Relaxed) {
+        mark_waiting(job, "登录失效, 正在重新登录");
+        return true;
+    }
+    if !clock.ready {
+        mark_waiting(job, "正在同步选课系统时间");
+        return false;
+    }
+    if rush_holds_watch(session, clock) {
+        mark_waiting(job, "抢课进行中, 监视稍后继续");
+        return false;
+    }
+    let interval = watch_interval_ms(clock.now_ms());
+    let stamp = now_millis();
+    if watch_clock
+        .get(&job.id)
+        .is_some_and(|last| stamp.saturating_sub(*last) < interval)
+    {
+        return false;
+    }
+    watch_clock.insert(job.id.clone(), stamp);
+    if job
+        .watch
+        .as_ref()
+        .and_then(|spec| spec.blind.as_ref())
+        .is_none()
+    {
+        job.status = JobStatus::Failed;
+        job.message = "盲抢任务缺少博雅小类".to_string();
+        store::put_job(job);
+        return false;
+    }
+    spawn_blind_job(job.clone(), school.clone(), session.clone(), interval);
     false
 }
 
@@ -983,6 +1038,134 @@ fn spawn_watch_job(job: Job, school: School, session: Session) {
         store::put_job(&job);
         clear_running(&job.id);
     });
+}
+
+fn spawn_blind_job(job: Job, school: School, session: Session, interval_ms: u128) {
+    mark_running(&job.id);
+    thread::spawn(move || {
+        crate::log::write(&format!("开始盲抢扫描 {} {}", job.id, job.name));
+        let (mut school, mut session) = backend::live_pair().unwrap_or((school, session));
+        if let Err(err) = school.refresh_student(&mut session) {
+            finish_blind_error(&job.id, &err, interval_ms);
+            clear_running(&job.id);
+            return;
+        }
+        let _ = backend::store_live_pair(school.clone(), session.clone());
+        let Some(spec) = job.watch.as_ref().and_then(|item| item.blind.clone()) else {
+            finish_blind_fail(&job.id, "盲抢任务缺少博雅小类");
+            clear_running(&job.id);
+            return;
+        };
+        if !blind_job_active(&job.id) {
+            clear_running(&job.id);
+            return;
+        }
+        finish_blind_wait(&job.id, &format!("正在扫描博雅 {}", spec.label));
+        match watch::scan_blind(&school, &session, &spec) {
+            Ok(watch::BlindScan::Limit(message)) => finish_blind_ok(&job.id, &message),
+            Ok(watch::BlindScan::Wait(message)) => {
+                finish_blind_wait(&job.id, &watch_wait_message(&message, interval_ms));
+            }
+            Ok(watch::BlindScan::Grab(target)) => {
+                let Some(mut fresh) = store::get_job(&job.id) else {
+                    clear_running(&job.id);
+                    return;
+                };
+                if !matches!(fresh.status, JobStatus::Queued | JobStatus::Waiting) {
+                    clear_running(&job.id);
+                    return;
+                }
+                fresh.status = JobStatus::Running;
+                fresh.message = format!(
+                    "发现空闲课 {} {}, 正在选课",
+                    target.course_number, target.course_name
+                );
+                store::put_job(&fresh);
+                match watch::choose_blind(&school, &session, &target) {
+                    Ok(watch::BlindScan::Limit(message)) => {
+                        append_blind_log(&job.id, &message);
+                        finish_blind_ok(&job.id, &message);
+                    }
+                    Ok(watch::BlindScan::Wait(message)) => {
+                        append_blind_log(&job.id, &message);
+                        finish_blind_wait(&job.id, &watch_wait_message(&message, interval_ms));
+                    }
+                    Ok(watch::BlindScan::Grab(_)) => {
+                        finish_blind_wait(&job.id, "选课结果未确认, 继续监视");
+                    }
+                    Err(err) => finish_blind_error(&job.id, &err, interval_ms),
+                }
+            }
+            Err(err) => finish_blind_error(&job.id, &err, interval_ms),
+        }
+        crate::log::write(&format!("盲抢扫描结束 {}", job.id));
+        clear_running(&job.id);
+    });
+}
+
+fn blind_job_active(id: &str) -> bool {
+    store::get_job(id).is_some_and(|job| {
+        matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+        )
+    })
+}
+
+fn finish_blind_ok(id: &str, message: &str) {
+    let Some(mut job) = store::get_job(id) else {
+        return;
+    };
+    if !matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+    ) {
+        return;
+    }
+    job.status = JobStatus::Succeeded;
+    job.message = message.to_string();
+    store::put_job(&job);
+}
+
+fn finish_blind_fail(id: &str, message: &str) {
+    let Some(mut job) = store::get_job(id) else {
+        return;
+    };
+    job.status = JobStatus::Failed;
+    job.message = message.to_string();
+    store::put_job(&job);
+}
+
+fn finish_blind_wait(id: &str, message: &str) {
+    let Some(mut job) = store::get_job(id) else {
+        return;
+    };
+    if !matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+    ) {
+        return;
+    }
+    job.status = JobStatus::Waiting;
+    job.message = message.to_string();
+    store::put_job(&job);
+}
+
+fn finish_blind_error(id: &str, err: &str, interval_ms: u128) {
+    if api::session_expired(err) || err.contains("读取学籍失败") {
+        BLIND_RELOGIN.store(true, Ordering::Relaxed);
+        finish_blind_wait(id, "登录失效, 正在重新登录");
+        return;
+    }
+    finish_blind_wait(id, &watch_wait_message(err, interval_ms));
+}
+
+fn append_blind_log(id: &str, line: &str) {
+    let Some(mut job) = store::get_job(id) else {
+        return;
+    };
+    job.log.push(line.to_string());
+    store::put_job(&job);
 }
 
 fn now_millis() -> u128 {

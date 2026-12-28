@@ -319,6 +319,8 @@ pub struct Course {
     pub credit: String,
     pub selected: bool,
     pub classes: Vec<TeachingClass>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1866,7 +1868,20 @@ fn parse_course(row: &Value, class_row: bool) -> Course {
         selected: row["selected"].as_bool().unwrap_or(false)
             || classes.iter().any(|item| item.chosen),
         classes,
+        tags: course_tags(row),
     }
+}
+
+fn course_tags(row: &Value) -> Vec<String> {
+    let raw = first_text(row, &["courseFlag", "courseFlagName", "tagName"]);
+    let mut tags = Vec::new();
+    for part in raw.split([',', '，', ';', '；', '|', '/', '\\']) {
+        let tag = part.trim();
+        if !tag.is_empty() && !tags.iter().any(|item| item == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    tags
 }
 
 fn parse_volunteer_row(row: &Value) -> Vec<VolunteerItem> {

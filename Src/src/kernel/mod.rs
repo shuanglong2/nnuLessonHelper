@@ -8,7 +8,8 @@ pub use exec::{
     needs_kind_bind,
 };
 pub use model::{
-    Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
+    BlindWatch, Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology,
+    WatchSpec,
 };
 pub use operate::{
     OperateReq, cached_ids, job_stop_flag, operate, snapshot_ids, start_poller, stop_poller,

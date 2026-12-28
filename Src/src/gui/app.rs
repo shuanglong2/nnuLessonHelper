@@ -1374,7 +1374,10 @@ impl AppView {
                                                 .outline()
                                                 .child(format!("班级 {}", course.class_count)),
                                         )
-                                    }),
+                                    })
+                                    .children(course.tags.iter().map(|tag| {
+                                        Tag::danger().large().outline().child(tag.clone())
+                                    })),
                             ),
                     ),
             )
@@ -1406,6 +1409,9 @@ impl AppView {
                                 .when(!course.department.is_empty(), |this| {
                                     this.child(Tag::info().child(course.department.clone()))
                                 })
+                                .children(course.tags.iter().map(|tag| {
+                                    Tag::danger().outline().child(tag.clone())
+                                }))
                                 .child(
                                     Tag::warning()
                                         .outline()

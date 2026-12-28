@@ -140,6 +140,7 @@ impl QuickView {
             require_capacity: self.watch_capacity,
             require_conflict: self.watch_conflict,
             interval_ms: 5000,
+            blind: None,
         });
         self.finish_enqueue(plan, watch, open_at, window, cx);
     }

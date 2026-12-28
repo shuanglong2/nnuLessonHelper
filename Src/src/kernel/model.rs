@@ -209,10 +209,32 @@ pub struct ExecReport {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlindWatch {
+    #[serde(default = "default_boya_kind")]
+    pub kind: String,
+    pub category: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub allow_untagged: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_boya_kind() -> String {
+    "博雅".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WatchSpec {
     pub require_capacity: bool,
     pub require_conflict: bool,
     pub interval_ms: u64,
+    #[serde(default)]
+    pub blind: Option<BlindWatch>,
 }
 
 impl Default for WatchSpec {
@@ -221,6 +243,7 @@ impl Default for WatchSpec {
             require_capacity: true,
             require_conflict: true,
             interval_ms: 2000,
+            blind: None,
         }
     }
 }
