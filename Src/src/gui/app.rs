@@ -2589,9 +2589,15 @@ impl AppView {
         self.status = "正在读取实验班...".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let class_id_for_query = class_id.clone();
             let result = cx
                 .background_spawn(async move {
-                    school.test_classes(&session.student, &session.token, kind, &class_id)
+                    school.test_classes(
+                        &session.student,
+                        &session.token,
+                        kind,
+                        &class_id_for_query,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
