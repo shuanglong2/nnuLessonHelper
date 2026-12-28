@@ -151,11 +151,7 @@ pub fn selected(
     }
 }
 
-pub fn held_ids(
-    school: &School,
-    student: &Student,
-    token: &str,
-) -> Result<Vec<String>, String> {
+pub fn held_ids(school: &School, student: &Student, token: &str) -> Result<Vec<String>, String> {
     selected(school, student, token).map(|items| {
         items
             .into_iter()

@@ -602,9 +602,7 @@ impl School {
             type_code: batch
                 .map(|item| first_text(item, &["typeCode", "xklclx"]))
                 .unwrap_or_default(),
-            type_name: batch
-                .map(|item| text(item, "typeName"))
-                .unwrap_or_default(),
+            type_name: batch.map(|item| text(item, "typeName")).unwrap_or_default(),
             campus,
             campus_name,
             strategy: batch
@@ -1038,7 +1036,10 @@ impl School {
                         ("jxbid", teaching_class_id.to_string()),
                         ("electiveBatchCode", student.batch_code.clone()),
                         ("studentCode", student.number.clone()),
-                        ("isMajor", kind.add_major(SelectPhase::of(student)).to_string()),
+                        (
+                            "isMajor",
+                            kind.add_major(SelectPhase::of(student)).to_string(),
+                        ),
                         ("teachingClassType", kind.code().to_string()),
                         ("campus", student.campus.clone()),
                         ("checkCapacity", "0".to_string()),
@@ -1183,10 +1184,7 @@ impl School {
                         &row,
                         &["code", "ZXNJ", "ZXYX", "FXNJ", "FXYX", "WZYNJ", "WZYYX"],
                     );
-                    let name = first_text(
-                        &row,
-                        &["name", "ZXNJ", "ZXYXMC", "FXYXMC", "WZYYXMC"],
-                    );
+                    let name = first_text(&row, &["name", "ZXNJ", "ZXYXMC", "FXYXMC", "WZYYXMC"]);
                     if !code.is_empty() {
                         items.push(CascadeOption {
                             name: if name.is_empty() { code.clone() } else { name },

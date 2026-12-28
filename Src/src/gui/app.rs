@@ -185,7 +185,10 @@ enum ConfirmAction {
         title: String,
         test_id: String,
     },
-    Delete { class_id: String, title: String },
+    Delete {
+        class_id: String,
+        title: String,
+    },
 }
 
 impl QueryPage {
@@ -1634,128 +1637,127 @@ impl AppView {
         } else {
             for item in &self.selected {
                 let class_id = item.teaching_class_id.clone();
-                list =
-                    list.child(
-                        GroupBox::new().fill().child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(div().text_color(rgb(TEXT)).child(format!(
+                list = list.child(
+                    GroupBox::new().fill().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div().text_color(rgb(TEXT)).child(format!(
                                     "[{}] {}",
                                     item.course_number, item.course_name
-                                )))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .when(!item.course_index.is_empty(), |this| {
-                                            this.child(
-                                                Tag::secondary()
-                                                    .child(format!("课序号 {}", item.course_index)),
-                                            )
-                                        })
-                                        .when(
-                                            self.phase() == SelectPhase::Preselect
-                                                && !item.volunteer.is_empty(),
-                                            |this| {
-                                                this.child(
-                                                    Tag::info().child(format!(
-                                                        "第 {} 志愿",
-                                                        item.volunteer
-                                                    )),
-                                                )
-                                            },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when(!item.course_index.is_empty(), |this| {
+                                        this.child(
+                                            Tag::secondary()
+                                                .child(format!("课序号 {}", item.course_index)),
                                         )
-                                        .when(item.is_test, |this| {
-                                            this.child(Tag::secondary().child("实验班"))
-                                        })
-                                        .when(!item.category.is_empty(), |this| {
+                                    })
+                                    .when(
+                                        self.phase() == SelectPhase::Preselect
+                                            && !item.volunteer.is_empty(),
+                                        |this| {
                                             this.child(
-                                                Tag::info().outline().child(item.category.clone()),
-                                            )
-                                        })
-                                        .when(!item.nature.is_empty(), |this| {
-                                            this.child(
-                                                Tag::warning().outline().child(item.nature.clone()),
-                                            )
-                                        })
-                                        .when(!item.credit.is_empty(), |this| {
-                                            this.child(
-                                                Tag::secondary()
-                                                    .child(format!("学分 {}", item.credit)),
-                                            )
-                                        }),
-                                )
-                                .child(div().text_color(rgb(TEXT)).child(format!(
-                                    "{}  {}",
-                                    empty_dash(&item.teacher),
-                                    empty_dash(&item.department)
-                                )))
-                                .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.place)))
-                                .when(!item.capacity.is_empty(), |this| {
-                                    this.child(div().text_color(rgb(HINT)).child(
-                                        if self.phase() == SelectPhase::Direct {
-                                            format!("课容量 {}", empty_dash(&item.capacity))
-                                        } else {
-                                            format!(
-                                                "课容量 {}    第一志愿 {}",
-                                                empty_dash(&item.capacity),
-                                                empty_dash(&item.first_volunteer)
+                                                Tag::info()
+                                                    .child(format!("第 {} 志愿", item.volunteer)),
                                             )
                                         },
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .text_color(rgb(HINT))
-                                        .child(format!("教学班编号 {}", empty_dash(&class_id))),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "copy-{}",
-                                                item.teaching_class_id
-                                            )))
-                                            .ghost()
-                                            .small()
-                                            .label("复制编号")
-                                            .on_click(cx.listener({
+                                    )
+                                    .when(item.is_test, |this| {
+                                        this.child(Tag::secondary().child("实验班"))
+                                    })
+                                    .when(!item.category.is_empty(), |this| {
+                                        this.child(
+                                            Tag::info().outline().child(item.category.clone()),
+                                        )
+                                    })
+                                    .when(!item.nature.is_empty(), |this| {
+                                        this.child(
+                                            Tag::warning().outline().child(item.nature.clone()),
+                                        )
+                                    })
+                                    .when(!item.credit.is_empty(), |this| {
+                                        this.child(
+                                            Tag::secondary().child(format!("学分 {}", item.credit)),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_color(rgb(TEXT)).child(format!(
+                                "{}  {}",
+                                empty_dash(&item.teacher),
+                                empty_dash(&item.department)
+                            )))
+                            .child(div().text_color(rgb(TEXT)).child(empty_dash(&item.place)))
+                            .when(!item.capacity.is_empty(), |this| {
+                                this.child(div().text_color(rgb(HINT)).child(
+                                    if self.phase() == SelectPhase::Direct {
+                                        format!("课容量 {}", empty_dash(&item.capacity))
+                                    } else {
+                                        format!(
+                                            "课容量 {}    第一志愿 {}",
+                                            empty_dash(&item.capacity),
+                                            empty_dash(&item.first_volunteer)
+                                        )
+                                    },
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .text_color(rgb(HINT))
+                                    .child(format!("教学班编号 {}", empty_dash(&class_id))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "copy-{}",
+                                            item.teaching_class_id
+                                        )))
+                                        .ghost()
+                                        .small()
+                                        .label("复制编号")
+                                        .on_click(
+                                            cx.listener({
                                                 let class_id = class_id.clone();
                                                 move |this, _, _, cx| {
                                                     this.copy_text(class_id.clone(), cx)
                                                 }
+                                            }),
+                                        ),
+                                    )
+                                    .when(!class_id.is_empty() && !item.is_test, |this| {
+                                        this.child(
+                                            Button::new(SharedString::from(format!(
+                                                "drop-{}",
+                                                class_id
+                                            )))
+                                            .label(self.phase().drop_label())
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener({
+                                                let class_id = class_id.clone();
+                                                let title = item.course_name.clone();
+                                                move |this, _, _, cx| {
+                                                    this.confirm = Some(ConfirmAction::Delete {
+                                                        class_id: class_id.clone(),
+                                                        title: title.clone(),
+                                                    });
+                                                    cx.notify();
+                                                }
                                             })),
                                         )
-                                        .when(!class_id.is_empty() && !item.is_test, |this| {
-                                            this.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "drop-{}",
-                                                    class_id
-                                                )))
-                                                .label(self.phase().drop_label())
-                                                .disabled(self.busy)
-                                                .on_click(cx.listener({
-                                                    let class_id = class_id.clone();
-                                                    let title = item.course_name.clone();
-                                                    move |this, _, _, cx| {
-                                                        this.confirm =
-                                                            Some(ConfirmAction::Delete {
-                                                                class_id: class_id.clone(),
-                                                                title: title.clone(),
-                                                            });
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                            )
-                                        }),
-                                ),
-                        ),
-                    );
+                                    }),
+                            ),
+                    ),
+                );
             }
         }
         list
@@ -2559,7 +2561,13 @@ impl AppView {
             )
     }
 
-    fn begin_add(&mut self, class_id: String, title: String, has_test: bool, cx: &mut Context<Self>) {
+    fn begin_add(
+        &mut self,
+        class_id: String,
+        title: String,
+        has_test: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !has_test || self.phase() != SelectPhase::Direct {
             self.test_choices.clear();
             self.confirm = Some(ConfirmAction::Add {
@@ -2669,15 +2677,13 @@ impl AppView {
                                     .label("确认")
                                     .on_click(cx.listener(|this, _, _, cx| this.run_confirm(cx))),
                             )
-                            .child(
-                                Button::new("confirm-cancel")
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm = None;
-                                        this.test_choices.clear();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(Button::new("confirm-cancel").label("取消").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm = None;
+                                    this.test_choices.clear();
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             ),
         )
