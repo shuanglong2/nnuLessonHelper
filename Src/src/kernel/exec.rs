@@ -156,6 +156,7 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
 
     let mut held = match snapshot_start(school, session, plan, pace) {
         Ok(ids) => ids,
+        Err(_) if pace.rush() => crate::kernel::cached_ids().unwrap_or_default(),
         Err(err) => {
             return ExecReport {
                 ok: false,
@@ -314,7 +315,7 @@ fn run_step(
             Ok(())
         }
         StepOp::Delete => {
-            if !held.iter().any(|id| id == &step.teaching_class_id) {
+            if !pace.rush() && !held.iter().any(|id| id == &step.teaching_class_id) {
                 log.push(format!("{} 已不在课表, 跳过退课", step.teaching_class_id));
                 return Ok(());
             }
@@ -334,7 +335,7 @@ fn run_step(
             Ok(())
         }
         StepOp::Add => {
-            if held.iter().any(|id| id == &step.teaching_class_id) {
+            if !pace.rush() && held.iter().any(|id| id == &step.teaching_class_id) {
                 log.push(format!("{} 已在课表, 跳过选课", step.teaching_class_id));
                 return Ok(());
             }
@@ -570,7 +571,7 @@ fn add_class(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<(), String> {
-    if holds_now(school, session, teaching_class_id, pace) {
+    if !pace.rush() && holds_now(school, session, teaching_class_id, pace) {
         return Ok(());
     }
     let node = plan
@@ -592,12 +593,19 @@ fn add_class(
     let started = Instant::now();
     let mut last_err = String::new();
     if pace.rush() {
-        let test_id = if let Some(id) = preset_test.clone() {
-            Some(id)
-        } else if need_test {
-            school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)?
-        } else {
-            None
+        let test_id = loop {
+            if let Some(id) = preset_test.clone() {
+                break Some(id);
+            }
+            if !need_test {
+                break None;
+            }
+            match school.pick_test_class(&session.student, &session.token, kind, teaching_class_id)
+            {
+                Ok(id) => break id,
+                Err(err) if api::session_expired(&err) || pace.expired() => return Err(err),
+                Err(_) => thread::sleep(Duration::from_millis(50)),
+            }
         };
         let conflict_retry = plan.steps.iter().any(|step| step.op == StepOp::Delete);
         return crate::kernel::operate(
@@ -688,7 +696,7 @@ fn kernel_drop(
     teaching_class_id: &str,
     pace: Pace,
 ) -> Result<String, String> {
-    if dropped_now(school, session, teaching_class_id, pace) {
+    if !pace.rush() && dropped_now(school, session, teaching_class_id, pace) {
         return Ok("已不在课表".to_string());
     }
     let started = Instant::now();
@@ -778,11 +786,12 @@ fn snapshot_start(
     plan: &Plan,
     pace: Pace,
 ) -> Result<Vec<String>, String> {
+    if pace.rush() {
+        return Ok(crate::kernel::cached_ids().unwrap_or_default());
+    }
     match snapshot_retry_for(school, session, pace, start_budget(pace)) {
         Ok(ids) => Ok(ids),
-        Err(_) if pace.rush() && !plan.steps.iter().any(|step| step.op == StepOp::Delete) => {
-            Ok(Vec::new())
-        }
+        Err(_) if !plan.steps.iter().any(|step| step.op == StepOp::Delete) => Ok(Vec::new()),
         Err(err) => Err(err),
     }
 }
@@ -831,6 +840,17 @@ fn refresh_held(
     dropped: Option<&str>,
     pace: Pace,
 ) {
+    if pace.rush() {
+        if let Some(id) = dropped {
+            held.retain(|item| item != id);
+        }
+        if let Some(id) = added
+            && !held.iter().any(|item| item == id)
+        {
+            held.push(id.to_string());
+        }
+        return;
+    }
     if let Ok(ids) = snapshot_retry_for(school, session, pace, snapshot_budget(pace)) {
         *held = ids;
         return;

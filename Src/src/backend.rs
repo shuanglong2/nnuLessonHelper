@@ -168,6 +168,23 @@ pub fn live_pair() -> Option<(School, Session)> {
     LIVE.lock().ok().and_then(|guard| guard.clone())
 }
 
+pub fn store_live_pair(school: School, session: Session) -> Result<(), String> {
+    store_live(school, session)
+}
+
+pub fn clear_live() {
+    if let Ok(mut guard) = LIVE.lock() {
+        *guard = None;
+    }
+}
+
+pub fn relogin() -> Result<(School, Session), String> {
+    clear_live();
+    let (school, session) = auth::resume()?;
+    store_live(school.clone(), session.clone())?;
+    Ok((school, session))
+}
+
 fn snapshot_ok(snapshot: Snapshot) -> DaemonResponse {
     let mut response = DaemonResponse::ok();
     response.snapshot = Some(snapshot);

@@ -12,7 +12,6 @@ use super::when::TimePickView;
 use crate::api::{CourseKind, Student};
 use crate::kernel::{self, QuickClass, WatchSpec};
 use crate::link;
-use crate::phase::SelectPhase;
 use crate::store::JobKind;
 
 pub struct QuickView {
@@ -138,44 +137,6 @@ impl QuickView {
             require_conflict: self.watch_conflict,
             interval_ms: 2000,
         });
-        let need_capacity = self.kind == JobKind::Rush
-            && self.add_on
-            && self
-                .student
-                .as_ref()
-                .is_some_and(|student| SelectPhase::of(student) == SelectPhase::Direct);
-        if need_capacity {
-            if self.student.is_none() {
-                self.finish_enqueue(plan, watch, open_at, window, cx);
-                return;
-            }
-            self.busy = true;
-            self.status = "正在检查余量...".into();
-            cx.notify();
-            cx.spawn_in(window, async move |this, cx| {
-                let add_id = add_id.clone();
-                let check_id = add_id.clone();
-                let free = cx
-                    .background_spawn(async move { link::class_free(&check_id) })
-                    .await;
-                this.update_in(cx, |this, window, cx| {
-                    this.busy = false;
-                    match free {
-                        Ok(true) => this.finish_enqueue(plan, watch, open_at, window, cx),
-                        Ok(false) => {
-                            this.status = format!("{add_id} 当前已满, 不能选").into();
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            this.finish_enqueue(plan, watch, open_at, window, cx);
-                        }
-                    }
-                })
-                .ok();
-            })
-            .detach();
-            return;
-        }
         self.finish_enqueue(plan, watch, open_at, window, cx);
     }
 

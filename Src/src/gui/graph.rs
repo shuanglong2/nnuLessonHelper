@@ -13,7 +13,6 @@ use super::when::TimePickView;
 use crate::api::{CourseKind, CourseQuery, Student, TeachingClass, TimetableSlot, VolunteerItem};
 use crate::kernel::{self, CourseNode, Plan, Topology, WatchSpec};
 use crate::link;
-use crate::phase::SelectPhase;
 use crate::store::JobKind;
 
 pub const NODE_W: f32 = 248.0;
@@ -1307,56 +1306,13 @@ impl SolveView {
         if !plan.success {
             return;
         }
-        let check_capacity = self.kind == JobKind::Rush
-            && self
-                .student
-                .as_ref()
-                .is_some_and(|student| SelectPhase::of(student) == SelectPhase::Direct);
-        let ids: Vec<String> = plan
-            .target
-            .iter()
-            .filter(|id| {
-                !plan
-                    .topology
-                    .nodes
-                    .iter()
-                    .any(|node| node.teaching_class_id == **id && node.selected)
-            })
-            .cloned()
-            .collect();
         let mut plan = plan;
         if let Err(err) = kernel::bind_plan_kinds(&mut plan) {
             self.status = err.into();
             cx.notify();
             return;
         }
-        if !check_capacity || self.student.is_none() {
-            self.finish_enqueue(plan, window, cx);
-            return;
-        }
-        let fallback = plan.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let prepared = cx
-                .background_spawn(async move {
-                    for id in ids {
-                        if !link::class_free(&id)? {
-                            return Ok::<_, String>((plan, Some(id)));
-                        }
-                    }
-                    Ok((plan, None))
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| match prepared {
-                Ok((_, Some(id))) => {
-                    this.status = format!("{id} 当前已满, 抢课不能选入").into();
-                    cx.notify();
-                }
-                Ok((plan, None)) => this.finish_enqueue(plan, window, cx),
-                Err(_) => this.finish_enqueue(fallback, window, cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.finish_enqueue(plan, window, cx);
     }
 
     fn finish_enqueue(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {

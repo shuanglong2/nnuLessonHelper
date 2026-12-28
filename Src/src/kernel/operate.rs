@@ -12,6 +12,7 @@ use crate::phase;
 static HELD: Mutex<HeldState> = Mutex::new(HeldState {
     ids: Vec::new(),
     ready: false,
+    updated_ms: 0,
 });
 static POLLER: AtomicBool = AtomicBool::new(false);
 static CLASS_LOCKS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
@@ -37,7 +38,10 @@ fn current_stop() -> Arc<AtomicBool> {
 struct HeldState {
     ids: Vec<String>,
     ready: bool,
+    updated_ms: i64,
 }
+
+const HELD_FRESH_MS: i64 = 250;
 
 pub fn start_poller() {
     if POLLER.swap(true, Ordering::SeqCst) {
@@ -51,6 +55,7 @@ pub fn start_poller() {
                         if let Ok(mut held) = HELD.lock() {
                             held.ids = ids;
                             held.ready = true;
+                            held.updated_ms = local_ms();
                         }
                     }
                     Err(_) => {}
@@ -65,13 +70,44 @@ pub fn stop_poller() {
     POLLER.store(false, Ordering::SeqCst);
 }
 
+pub fn cached_ids() -> Option<Vec<String>> {
+    HELD.lock()
+        .ok()
+        .filter(|held| held.ready)
+        .map(|held| held.ids.clone())
+}
+
 pub fn snapshot_ids(school: &School, session: &Session) -> Vec<String> {
-    if let Ok(held) = HELD.lock()
-        && held.ready
-    {
-        return held.ids.clone();
+    if let Some(ids) = fresh_held() {
+        return ids;
     }
-    phase::held_ids(school, &session.student, &session.token).unwrap_or_default()
+    for _ in 0..8 {
+        match phase::held_ids(school, &session.student, &session.token) {
+            Ok(ids) => {
+                if let Ok(mut held) = HELD.lock() {
+                    held.ids = ids.clone();
+                    held.ready = true;
+                    held.updated_ms = local_ms();
+                }
+                return ids;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(80)),
+        }
+    }
+    HELD.lock()
+        .ok()
+        .filter(|held| held.ready)
+        .map(|held| held.ids.clone())
+        .unwrap_or_default()
+}
+
+fn fresh_held() -> Option<Vec<String>> {
+    let held = HELD.lock().ok()?;
+    if held.ready && local_ms().saturating_sub(held.updated_ms) <= HELD_FRESH_MS {
+        Some(held.ids.clone())
+    } else {
+        None
+    }
 }
 
 pub fn operate(
@@ -147,11 +183,15 @@ fn operate_with_stop(
                 match result {
                     Ok(()) => {}
                     Err(err) if api::already_held(&err) || api::already_dropped(&err) => {}
-                    Err(err) if api::session_expired(&err) => {
+                    Err(err) if api::session_expired(&err) || hard_stop(&err) => {
                         set_fail(&failed, err);
                         break;
                     }
-                    Err(err) if api::fatal(&err) && !(conflict_retry && err.contains("冲突")) => {
+                    Err(err)
+                        if api::fatal(&err)
+                            && !(conflict_retry && err.contains("冲突"))
+                            && !transient_rush(&err) =>
+                    {
                         set_fail(&failed, err);
                         break;
                     }
@@ -199,11 +239,8 @@ fn operate_with_stop(
 }
 
 fn confirmed(school: &School, session: &Session, teaching_class_id: &str, add: bool) -> bool {
-    if let Ok(held) = HELD.lock()
-        && held.ready
-    {
-        let has = held
-            .ids
+    if let Some(ids) = fresh_held() {
+        let has = ids
             .iter()
             .any(|id| id.eq_ignore_ascii_case(teaching_class_id));
         return if add { has } else { !has };
@@ -217,6 +254,20 @@ fn confirmed(school: &School, session: &Session, teaching_class_id: &str, add: b
         )
         .map(|held| if add { held } else { !held })
         .unwrap_or(false)
+}
+
+fn hard_stop(message: &str) -> bool {
+    message.contains("限选")
+        || message.contains("门数或学分")
+        || message.contains("教学班类型不合法")
+        || message.contains("教学班类型不能为空")
+}
+
+fn transient_rush(message: &str) -> bool {
+    message.contains("已满")
+        || message.contains("冲突")
+        || message.contains("不在可选教学班")
+        || api::not_open(message)
 }
 
 fn live_or(school: &School, session: &Session) -> (School, Session) {

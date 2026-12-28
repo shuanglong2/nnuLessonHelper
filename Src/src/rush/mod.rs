@@ -253,7 +253,6 @@ pub fn request_stop() {
 
 pub fn run_loop(once: bool) {
     STOP.store(false, Ordering::Relaxed);
-    kernel::start_poller();
     recover_interrupted();
     let mut live: Option<(School, Session)> = None;
     let mut watch_clock = HashMap::new();
@@ -276,6 +275,8 @@ pub fn run_loop(once: bool) {
                         if api::session_expired(&err) || err.contains("读取学籍失败") {
                             lost = true;
                         }
+                    } else if clock.ready {
+                        let _ = backend::store_live_pair(school.clone(), session.clone());
                     }
                     if !lost {
                         let rush_open = next_rush_open_ms(session);
@@ -286,6 +287,15 @@ pub fn run_loop(once: bool) {
                             if aligned_open != rush_open {
                                 if let Err(err) = clock.sync(school, session) {
                                     eprintln!("准备阶段同步时间失败: {err}");
+                                    if api::session_expired(&err) || err.contains("读取学籍失败")
+                                    {
+                                        lost = true;
+                                    }
+                                } else {
+                                    let _ = backend::store_live_pair(
+                                        school.clone(),
+                                        session.clone(),
+                                    );
                                 }
                                 if let Some(open) = rush_open {
                                     aligned_open = Some(open);
@@ -300,10 +310,16 @@ pub fn run_loop(once: bool) {
                                     && now < open - FIRE_AHEAD_MS
                                 {
                                     let _ = clock.align_second(school, session);
+                                    let _ = backend::store_live_pair(
+                                        school.clone(),
+                                        session.clone(),
+                                    );
                                     aligned_edge = true;
                                 }
                             }
-                        } else if clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS {
+                        } else if !rush_busy()
+                            && clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS
+                        {
                             if let Err(err) = clock.sync(school, session) {
                                 eprintln!("同步选课系统时间失败: {err}");
                                 if api::session_expired(&err) || err.contains("读取学籍失败")
@@ -312,6 +328,7 @@ pub fn run_loop(once: bool) {
                                 }
                             }
                             if !lost {
+                                let _ = backend::store_live_pair(school.clone(), session.clone());
                                 match school.keepalive(&session.student, &session.token) {
                                     Ok(()) => last_keepalive = clock.now_ms(),
                                     Err(err) if api::session_expired(&err) => {
@@ -327,12 +344,30 @@ pub fn run_loop(once: bool) {
                         }
                     }
                     if !lost {
+                        let preparing = next_rush_open_ms(session).is_some_and(|open| {
+                            let now_ms = clock.now_ms();
+                            now_ms >= open - PREPARE_AHEAD_MS && now_ms < open + RUSH_TAIL_MS
+                        });
+                        if preparing || rush_busy() {
+                            kernel::start_poller();
+                        } else {
+                            kernel::stop_poller();
+                        }
                         tick(school, session, &clock, &mut watch_clock);
                     }
                 }
                 if lost {
-                    live = None;
-                    clock.ready = false;
+                    match backend::relogin() {
+                        Ok(pair) => {
+                            live = Some(pair);
+                            clock.ready = false;
+                        }
+                        Err(err) => {
+                            eprintln!("重新登录失败: {err}");
+                            live = None;
+                            clock.ready = false;
+                        }
+                    }
                     continue;
                 }
             }
@@ -345,6 +380,7 @@ pub fn run_loop(once: bool) {
         }
         thread::sleep(loop_wait(&clock, live.as_ref().map(|(_, session)| session)));
     }
+    kernel::stop_poller();
 }
 
 pub fn daemon_running() -> bool {
@@ -460,6 +496,9 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
 }
 
 fn loop_wait(clock: &SchoolClock, session: Option<&Session>) -> Duration {
+    if rush_busy() {
+        return Duration::from_millis(20);
+    }
     let Some(session) = session else {
         return Duration::from_secs(5);
     };
@@ -537,6 +576,14 @@ fn mark_ops_running(job: &mut Job) {
     }
 }
 
+fn rush_busy() -> bool {
+    RUNNING
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|set| !set.is_empty()))
+        .unwrap_or(false)
+}
+
 fn job_running(id: &str) -> bool {
     RUNNING
         .lock()
@@ -589,27 +636,20 @@ fn spawn_rush_job(
     let flag = job_flag(&job.id);
     flag.store(false, Ordering::SeqCst);
     thread::spawn(move || {
-        let before = kernel::snapshot_ids(&school, &session);
+        kernel::start_poller();
+        let before = kernel::cached_ids().unwrap_or_default();
+        let now_ms = local_ms() + offset_ms;
+        let anchor_ms = match open_at_ms {
+            Some(open) if now_ms < open => open,
+            Some(open) if now_ms <= open + RUSH_TAIL_MS => open,
+            _ => now_ms,
+        };
         let report = kernel::with_job_stop(flag, || {
-            if let Some(open_at_ms) = open_at_ms {
-                if local_ms() + offset_ms <= open_at_ms + RUSH_TAIL_MS {
-                    kernel::execute_rush(&school, &session, &job.plan, offset_ms, open_at_ms)
-                } else {
-                    kernel::execute(&school, &session, &job.plan)
-                }
-            } else {
-                kernel::execute_rush(
-                    &school,
-                    &session,
-                    &job.plan,
-                    offset_ms,
-                    local_ms() + offset_ms,
-                )
-            }
+            kernel::execute_rush(&school, &session, &job.plan, offset_ms, anchor_ms)
         });
         let after = kernel::snapshot_ids(&school, &session);
         let mut job = store::get_job(&job.id).unwrap_or(job);
-        apply_report(&mut job, &report, before, after);
+        apply_report(&mut job, &report, before, after, offset_ms, open_at_ms);
         store::put_job(&job);
         clear_running(&job.id);
     });
@@ -640,6 +680,8 @@ fn apply_report(
     report: &kernel::ExecReport,
     before: Vec<String>,
     after: Vec<String>,
+    offset_ms: i64,
+    open_at_ms: Option<i64>,
 ) {
     job.log = report.log.clone();
     job.path = report.log.clone();
@@ -683,12 +725,21 @@ fn apply_report(
             report.message.clone()
         };
     }
+    let now_ms = local_ms() + offset_ms;
+    let in_window = open_at_ms
+        .map(|open| now_ms <= open + RUSH_TAIL_MS)
+        .unwrap_or(false);
     job.status = if report.ok {
         JobStatus::Succeeded
     } else if job.kind == JobKind::Rush
-        && (api::retryable(&report.message) || api::inconclusive(&report.message))
+        && in_window
+        && (api::retryable(&report.message)
+            || api::inconclusive(&report.message)
+            || report.message.contains("读取当前课表失败")
+            || report.message.contains("读取已选"))
         && !report.message.contains("超过开放时间")
         && !report.message.contains("截止前仍未确认")
+        && !api::fatal(&report.message)
     {
         JobStatus::Waiting
     } else {
