@@ -479,12 +479,16 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
         report(62.0, "Daemon 已就绪");
         return Ok(());
     }
-    let exe = paths::daemon_exe();
-    if !exe.is_file() {
-        return Err(format!("找不到 {}", exe.display()));
-    }
+    report(24.0, "正在解压 Daemon");
+    let exe = paths::prepare_daemon()?;
     report(28.0, "正在启动 Daemon");
-    paths::spawn(&exe, &[])?;
+    paths::spawn(
+        &exe,
+        &[
+            "--data-dir".to_string(),
+            paths::exe_dir().display().to_string(),
+        ],
+    )?;
     for step in 0..400 {
         if EXITING.load(Ordering::SeqCst) {
             stop_daemon();
@@ -515,13 +519,14 @@ pub fn stop_daemon() {
         thread::sleep(Duration::from_millis(50));
     }
     let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
+    paths::remove_daemon();
 }
 
 pub fn stop_for_exit() {
     if EXITING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = crate::link::shutdown();
+    stop_daemon();
 }
 
 fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {

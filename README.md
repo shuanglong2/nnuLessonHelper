@@ -12,11 +12,10 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 
 ## 程序
 
-- `Helper.exe`: 图形界面
-- `Daemon.exe`: 登录、查询、选课、退课、抢课和监视
+- `Helper.exe`: 图形界面, 内含 Daemon
 - 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
 
-运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止. Daemon 每次启动会清空并重写同目录 `daemon.log`.
+运行 `Helper.exe` 后, Helper 把 Daemon 解压到 `%Temp%\nnuLessonHelper`, 再通过 named pipe 拉起并连接. Daemon 的 `Cache.db`、`auth.json` 和 `daemon.log` 仍写在 Helper 所在目录. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, 然后删除临时目录里的 Daemon.
 
 Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
@@ -62,7 +61,7 @@ Src/src/
 
 ## 编译
 
-本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
+本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 先编译 `Daemon.exe`, 再把它嵌入 `Helper.exe`. 下载后只覆盖 `Publish` 里的 `Helper.exe`. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
 ## OCR HTTP
 
