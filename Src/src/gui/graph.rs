@@ -1810,4 +1810,3 @@ fn input(
 ) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
-
