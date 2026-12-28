@@ -1096,15 +1096,7 @@ impl School {
                 .query(&[("deleteParam", delete.to_string())]),
             "退选失败",
         )?;
-        self.settle_operate(
-            student,
-            token,
-            teaching_class_id,
-            false,
-            &value,
-            ok,
-            false,
-        )
+        self.settle_operate(student, token, teaching_class_id, false, &value, ok, false)
     }
 
     pub fn cascade(&self, token: &str, kind: CourseKind) -> Result<CascadeCatalog, String> {
