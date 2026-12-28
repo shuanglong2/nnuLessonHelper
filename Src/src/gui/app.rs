@@ -2592,12 +2592,7 @@ impl AppView {
             let class_id_for_query = class_id.clone();
             let result = cx
                 .background_spawn(async move {
-                    school.test_classes(
-                        &session.student,
-                        &session.token,
-                        kind,
-                        &class_id_for_query,
-                    )
+                    school.test_classes(&session.student, &session.token, kind, &class_id_for_query)
                 })
                 .await;
             this.update(cx, |this, cx| {
