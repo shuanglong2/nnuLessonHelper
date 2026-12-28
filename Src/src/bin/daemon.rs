@@ -7,7 +7,6 @@ use nnu_lesson_helper::backend;
 use nnu_lesson_helper::health;
 use nnu_lesson_helper::ipc::{self, DaemonRequest, DaemonResponse};
 use nnu_lesson_helper::log;
-use nnu_lesson_helper::paths;
 use nnu_lesson_helper::rush;
 use nnu_lesson_helper::store;
 
@@ -15,44 +14,20 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     log::init();
-    if let Err(err) = start_ocr() {
-        log::write(&err);
-        stop_ocr();
-        std::process::exit(1);
+    match ocr::warmup(|_, _| {}) {
+        Ok(()) => log::write("远程 OCR 已就绪"),
+        Err(err) => log::write(&format!("远程 OCR 暂不可用: {err}")),
     }
-    if let Err(err) = ocr::warmup(|_, _| {}) {
-        log::write(&err);
-        stop_ocr();
-        std::process::exit(1);
-    }
-    log::write("OCR 已就绪");
+    ocr::start_keepalive();
     store::purge_rush_jobs();
     health::start();
     thread::spawn(|| rush::run_loop(false));
     let result = serve();
-    stop_ocr();
     log::write("Daemon 退出");
     if let Err(err) = result {
         log::write(&err);
         std::process::exit(1);
     }
-}
-
-fn start_ocr() -> Result<(), String> {
-    if ipc::ocr_ping().is_ok() {
-        return Ok(());
-    }
-    let exe = paths::ocr_exe();
-    if !exe.is_file() {
-        return Err(format!("找不到 {}", exe.display()));
-    }
-    paths::spawn(&exe, &["--pipe", &ipc::ocr_pipe()])?;
-    Ok(())
-}
-
-fn stop_ocr() {
-    let _ = ipc::ocr_shutdown();
-    let _ = paths::wait_exe_gone(&paths::ocr_exe(), std::time::Duration::from_millis(1500));
 }
 
 fn serve() -> Result<(), String> {

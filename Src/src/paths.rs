@@ -27,8 +27,8 @@ pub fn daemon_exe() -> PathBuf {
     exe_dir().join("Daemon.exe")
 }
 
-pub fn ocr_exe() -> PathBuf {
-    exe_dir().join("OCR.exe")
+pub fn ocr_config() -> PathBuf {
+    exe_dir().join("ocr.env")
 }
 
 pub fn spawn(exe: &Path, args: &[&str]) -> Result<Child, String> {

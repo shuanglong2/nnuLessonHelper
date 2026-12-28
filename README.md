@@ -14,11 +14,11 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 
 - `Helper.exe`: 图形界面
 - `Daemon.exe`: 登录、查询、选课、退课、抢课和监视
-- `OCR.exe`: 独立验证码识别, 由 Daemon 拉起
+- 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
 
-运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 再拉起同目录 `OCR.exe`. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止, Daemon 再通知 OCR 自行退出. Daemon 每次启动会清空并重写同目录 `daemon.log`.
+运行 `Helper.exe` 后, Helper 通过 named pipe 拉起并连接同目录 `Daemon.exe`. Daemon 读取同目录 `ocr.env`, 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时向 Daemon 发送终止. Daemon 每次启动会清空并重写同目录 `daemon.log`.
 
-三者用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开.
+Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. 管道名按运行目录区分, 复制到单独目录后可以多开. OCR 请求头带 `ocr.env` 里的 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
 程序不建立在登录之上. Daemon 每 0.5 秒检查选课服务器. 服务器在线时正常登录、同步缓存和执行; 离线或重启时冻结监视. 顶栏显示姓名、时间、在线或离线, 以及延迟. 进入后默认打开课程推荐. 服务器恢复后立即重新登录并继续监视.
 
@@ -50,7 +50,7 @@ Src/src/
   store/     本地缓存和监视任务
   sync.rs    在线时同步课程缓存
   kernel/    求解, 执行, Failover, Rollback
-  ipc/       Helper、Daemon、OCR 的管道协议
+  ipc/       Helper 与 Daemon 的管道协议
   backend/   Daemon 处理 Helper 请求
   link/      Helper 调用 Daemon
   log.rs     Daemon 运行日志
@@ -62,14 +62,20 @@ Src/src/
 
 ## 编译
 
-本地不编译. `OCR.exe` 来自独立仓库, 编译一次后放在 `Publish` 即可. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件, 保留已有 `OCR.exe`. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
+本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 编译 win x64 release 的 `Helper.exe` 和 `Daemon.exe`, 下载后覆盖 `Publish` 里这两个文件, 保留已有 `ocr.env`. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
-## OCR 管道
+## OCR HTTP
 
-`OCR.exe --pipe <name>`
+运行目录放置 `ocr.env`:
 
-- `{"op":"ping"}`
-- `{"op":"recognize","image":"<base64>","charset":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`
-- `{"op":"shutdown"}`
+```
+Host=服务器地址
+Port=17891
+Header=X-Token
+Token=访问令牌
+```
 
-默认识别数字和大写字母.
+- `GET /ping`
+- `POST /recognize`, JSON 为 `{"image":"<base64>","charset":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`
+
+每个请求都要带 `ocr.env` 指定的请求头. 默认识别数字和大写字母.

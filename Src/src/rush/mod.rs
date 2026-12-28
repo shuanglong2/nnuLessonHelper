@@ -276,6 +276,7 @@ pub fn run_loop(once: bool) {
     let mut aligned_open: Option<i64> = None;
     let mut aligned_edge = false;
     let mut was_online = health::online();
+    let mut login_backoff_ms = 500u64;
     loop {
         if STOP.load(Ordering::Relaxed) {
             break;
@@ -307,9 +308,11 @@ pub fn run_loop(once: bool) {
             if once {
                 break;
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(login_backoff_ms));
+            login_backoff_ms = login_backoff_ms.saturating_mul(2).min(10_000);
             continue;
         }
+        login_backoff_ms = 500;
         match refresh_live(&mut live) {
             Ok(()) => {
                 let mut lost = false;
@@ -440,6 +443,8 @@ pub fn run_loop(once: bool) {
                             crate::log::write(&format!("重新登录失败: {err}"));
                             live = None;
                             clock.ready = false;
+                            thread::sleep(Duration::from_millis(login_backoff_ms));
+                            login_backoff_ms = login_backoff_ms.saturating_mul(2).min(10_000);
                         }
                     }
                     continue;
@@ -474,10 +479,6 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
         report(62.0, "Daemon 已就绪");
         return Ok(());
     }
-    let ocr = paths::ocr_exe();
-    if !ocr.is_file() {
-        return Err(format!("找不到 {}", ocr.display()));
-    }
     let exe = paths::daemon_exe();
     if !exe.is_file() {
         return Err(format!("找不到 {}", exe.display()));
@@ -494,7 +495,7 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
             return Ok(());
         }
         let progress = 32.0 + (step as f32 / 400.0) * 28.0;
-        report(progress, "正在等待 Daemon 和 OCR");
+        report(progress, "正在等待 Daemon");
         thread::sleep(Duration::from_millis(50));
     }
     Err("Daemon 管道没有就绪".to_string())
@@ -502,7 +503,6 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
 
 pub fn stop_daemon() {
     let daemon = paths::daemon_exe();
-    let ocr = paths::ocr_exe();
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         if daemon_running() {
@@ -515,7 +515,6 @@ pub fn stop_daemon() {
         thread::sleep(Duration::from_millis(50));
     }
     let _ = paths::wait_exe_gone(&daemon, Duration::from_millis(2000));
-    let _ = paths::wait_exe_gone(&ocr, Duration::from_millis(2000));
 }
 
 pub fn stop_for_exit() {

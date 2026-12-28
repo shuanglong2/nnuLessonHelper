@@ -145,22 +145,6 @@ impl DaemonResponse {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct OcrRequest {
-    op: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    charset: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct OcrResponse {
-    ok: bool,
-    text: Option<String>,
-    error: Option<String>,
-}
-
 pub fn instance_id() -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     paths::exe_dir().hash(&mut hasher);
@@ -169,10 +153,6 @@ pub fn instance_id() -> String {
 
 pub fn daemon_pipe() -> String {
     format!("nnu-daemon-{}", instance_id())
-}
-
-pub fn ocr_pipe() -> String {
-    format!("nnu-ocr-{}", instance_id())
 }
 
 pub fn connect(name: &str) -> Result<Stream, String> {
@@ -253,65 +233,5 @@ fn call_daemon_retry(request: &DaemonRequest, tries: u32) -> Result<DaemonRespon
         Err(response
             .error
             .unwrap_or_else(|| "Daemon 调用失败".to_string()))
-    }
-}
-
-pub fn ocr_ping() -> Result<(), String> {
-    let mut stream = connect_retry(&ocr_pipe(), 1)?;
-    write_json(
-        &mut stream,
-        &OcrRequest {
-            op: "ping".to_string(),
-            image: None,
-            charset: None,
-        },
-    )?;
-    let response: OcrResponse = read_json(&mut stream)?;
-    if response.ok {
-        Ok(())
-    } else {
-        Err(response.error.unwrap_or_else(|| "OCR 未就绪".to_string()))
-    }
-}
-
-pub fn ocr_shutdown() -> Result<(), String> {
-    let mut stream = connect_retry(&ocr_pipe(), 8)?;
-    write_json(
-        &mut stream,
-        &OcrRequest {
-            op: "shutdown".to_string(),
-            image: None,
-            charset: None,
-        },
-    )?;
-    let response: OcrResponse = read_json(&mut stream)?;
-    if response.ok {
-        Ok(())
-    } else {
-        Err(response.error.unwrap_or_else(|| "OCR 关闭失败".to_string()))
-    }
-}
-
-pub fn ocr_recognize(image: &[u8]) -> Result<String, String> {
-    let mut stream = connect_retry(&ocr_pipe(), 20)?;
-    write_json(
-        &mut stream,
-        &OcrRequest {
-            op: "recognize".to_string(),
-            image: Some(base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                image,
-            )),
-            charset: Some(OCR_CHARSET.to_string()),
-        },
-    )?;
-    let response: OcrResponse = read_json(&mut stream)?;
-    if response.ok {
-        response
-            .text
-            .filter(|text| !text.is_empty())
-            .ok_or_else(|| "OCR 没有识别出验证码".to_string())
-    } else {
-        Err(response.error.unwrap_or_else(|| "OCR 识别失败".to_string()))
     }
 }

@@ -821,7 +821,7 @@ impl AppView {
     fn boot_page(&self) -> impl IntoElement {
         let steps = [
             (0, "启动后台服务"),
-            (1, "等待 Daemon 和 OCR"),
+            (1, "等待 Daemon"),
             (2, "读取缓存并进入"),
         ];
         let mut step_list = div().flex().flex_col().gap_2();
