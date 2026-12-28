@@ -608,17 +608,17 @@ fn add_class(
             }
         };
         let conflict_retry = plan.steps.iter().any(|step| step.op == StepOp::Delete);
-        return crate::kernel::operate(
+        return crate::kernel::operate(crate::kernel::OperateReq {
             school,
             session,
-            true,
+            add: true,
             teaching_class_id,
             kind,
-            test_id.as_deref(),
-            pace.deadline_ms(),
-            pace.offset_ms(),
+            test_teaching_class_id: test_id.as_deref(),
+            deadline_ms: pace.deadline_ms(),
+            offset_ms: pace.offset_ms(),
             conflict_retry,
-        );
+        });
     }
     loop {
         if !api::not_open(&last_err) && holds_now(school, session, teaching_class_id, pace) {
@@ -702,17 +702,17 @@ fn kernel_drop(
     let started = Instant::now();
     let mut last_err = String::new();
     if pace.rush() {
-        crate::kernel::operate(
+        crate::kernel::operate(crate::kernel::OperateReq {
             school,
             session,
-            false,
+            add: false,
             teaching_class_id,
-            crate::api::CourseKind::Recommend,
-            None,
-            pace.deadline_ms(),
-            pace.offset_ms(),
-            false,
-        )?;
+            kind: crate::api::CourseKind::Recommend,
+            test_teaching_class_id: None,
+            deadline_ms: pace.deadline_ms(),
+            offset_ms: pace.offset_ms(),
+            conflict_retry: false,
+        })?;
         return Ok("已不在课表".to_string());
     }
     loop {

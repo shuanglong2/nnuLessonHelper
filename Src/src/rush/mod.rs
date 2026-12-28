@@ -661,9 +661,9 @@ fn finish_job(
     job.message = report.message.clone();
     job.status = if report.ok {
         JobStatus::Succeeded
-    } else if job.kind == JobKind::Watch && watch_retry(&report.message) {
-        JobStatus::Waiting
-    } else if job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms) {
+    } else if (job.kind == JobKind::Watch && watch_retry(&report.message))
+        || (job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms))
+    {
         JobStatus::Waiting
     } else {
         JobStatus::Failed

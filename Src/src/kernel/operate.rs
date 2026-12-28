@@ -49,17 +49,13 @@ pub fn start_poller() {
     }
     thread::spawn(|| {
         while POLLER.load(Ordering::SeqCst) {
-            if let Some((school, session)) = backend::live_pair() {
-                match phase::held_ids(&school, &session.student, &session.token) {
-                    Ok(ids) => {
-                        if let Ok(mut held) = HELD.lock() {
-                            held.ids = ids;
-                            held.ready = true;
-                            held.updated_ms = local_ms();
-                        }
-                    }
-                    Err(_) => {}
-                }
+            if let Some((school, session)) = backend::live_pair()
+                && let Ok(ids) = phase::held_ids(&school, &session.student, &session.token)
+                && let Ok(mut held) = HELD.lock()
+            {
+                held.ids = ids;
+                held.ready = true;
+                held.updated_ms = local_ms();
             }
             thread::sleep(Duration::from_millis(80));
         }
@@ -110,19 +106,25 @@ fn fresh_held() -> Option<Vec<String>> {
     }
 }
 
-pub fn operate(
-    school: &School,
-    session: &Session,
-    add: bool,
-    teaching_class_id: &str,
-    kind: CourseKind,
-    test_teaching_class_id: Option<&str>,
-    deadline_ms: Option<i64>,
-    offset_ms: i64,
-    conflict_retry: bool,
-) -> Result<(), String> {
+pub struct OperateReq<'a> {
+    pub school: &'a School,
+    pub session: &'a Session,
+    pub add: bool,
+    pub teaching_class_id: &'a str,
+    pub kind: CourseKind,
+    pub test_teaching_class_id: Option<&'a str>,
+    pub deadline_ms: Option<i64>,
+    pub offset_ms: i64,
+    pub conflict_retry: bool,
+}
+
+pub fn operate(req: OperateReq<'_>) -> Result<(), String> {
     let stop = current_stop();
-    operate_with_stop(
+    operate_with_stop(req, stop)
+}
+
+fn operate_with_stop(req: OperateReq<'_>, stop: Arc<AtomicBool>) -> Result<(), String> {
+    let OperateReq {
         school,
         session,
         add,
@@ -131,23 +133,8 @@ pub fn operate(
         test_teaching_class_id,
         deadline_ms,
         offset_ms,
-        stop,
         conflict_retry,
-    )
-}
-
-fn operate_with_stop(
-    school: &School,
-    session: &Session,
-    add: bool,
-    teaching_class_id: &str,
-    kind: CourseKind,
-    test_teaching_class_id: Option<&str>,
-    deadline_ms: Option<i64>,
-    offset_ms: i64,
-    stop: Arc<AtomicBool>,
-    conflict_retry: bool,
-) -> Result<(), String> {
+    } = req;
     let lock = class_lock(teaching_class_id);
     let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
     if confirmed(school, session, teaching_class_id, add) {

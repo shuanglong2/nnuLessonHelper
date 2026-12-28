@@ -17,7 +17,6 @@ use crate::store::JobKind;
 pub struct QuickView {
     kind: JobKind,
     host: WeakEntity<AppView>,
-    student: Option<Student>,
     drop_on: bool,
     add_on: bool,
     drop_id: Entity<InputState>,
@@ -48,7 +47,6 @@ impl QuickView {
         Self {
             kind,
             host,
-            student,
             drop_on: false,
             add_on: true,
             drop_id: input(window, cx, "退课教学班编号"),
