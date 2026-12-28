@@ -166,12 +166,7 @@ fn operate_with_stop(
                 if stop_confirm.load(Ordering::SeqCst) || expired(deadline_ms, offset_ms) {
                     break;
                 }
-                if failed
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-                    .is_some()
-                {
+                if failed.lock().ok().and_then(|guard| guard.clone()).is_some() {
                     break;
                 }
                 let (school, session) = live_or(school, session);

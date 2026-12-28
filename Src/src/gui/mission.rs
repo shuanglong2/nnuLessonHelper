@@ -8,9 +8,9 @@ use gpui_kit::*;
 use super::app::{AppView, GREEN, HINT, LINE, RED, TEXT};
 use super::graph::{SolveOpen, SolveView};
 use super::quick::QuickView;
+use crate::kernel::StepOp;
 use crate::link;
 use crate::rush;
-use crate::kernel::StepOp;
 use crate::store::{self, Job, JobKind, JobStatus, OpStatus};
 
 pub struct MissionUi {
@@ -166,7 +166,11 @@ impl AppView {
                         .flex()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_color(rgb(TEXT)).child(format!("{title}  {info}")))
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .child(format!("{title}  {info}")),
+                        )
                         .child(
                             div()
                                 .text_color(rgb(op_color(op.status)))

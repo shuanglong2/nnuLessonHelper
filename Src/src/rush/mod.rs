@@ -230,7 +230,13 @@ fn tick(
         mark_ops_running(&mut job);
         store::put_job(&job);
         if job.kind == JobKind::Rush {
-            spawn_rush_job(job, school.clone(), session.clone(), clock.offset_ms, open_at_ms);
+            spawn_rush_job(
+                job,
+                school.clone(),
+                session.clone(),
+                clock.offset_ms,
+                open_at_ms,
+            );
             continue;
         }
         let report = kernel::execute(school, session, &job.plan);
@@ -541,7 +547,9 @@ fn job_running(id: &str) -> bool {
 
 fn mark_running(id: &str) {
     let mut guard = RUNNING.lock().unwrap_or_else(|err| err.into_inner());
-    guard.get_or_insert_with(HashSet::new).insert(id.to_string());
+    guard
+        .get_or_insert_with(HashSet::new)
+        .insert(id.to_string());
 }
 
 fn clear_running(id: &str) {
@@ -607,7 +615,12 @@ fn spawn_rush_job(
     });
 }
 
-fn finish_job(mut job: Job, report: kernel::ExecReport, clock: &SchoolClock, open_at_ms: Option<i64>) {
+fn finish_job(
+    mut job: Job,
+    report: kernel::ExecReport,
+    clock: &SchoolClock,
+    open_at_ms: Option<i64>,
+) {
     job.log = report.log.clone();
     job.message = report.message.clone();
     job.status = if report.ok {
@@ -622,7 +635,12 @@ fn finish_job(mut job: Job, report: kernel::ExecReport, clock: &SchoolClock, ope
     store::put_job(&job);
 }
 
-fn apply_report(job: &mut Job, report: &kernel::ExecReport, before: Vec<String>, after: Vec<String>) {
+fn apply_report(
+    job: &mut Job,
+    report: &kernel::ExecReport,
+    before: Vec<String>,
+    after: Vec<String>,
+) {
     job.log = report.log.clone();
     job.path = report.log.clone();
     job.message = report.message.clone();
@@ -638,8 +656,8 @@ fn apply_report(job: &mut Job, report: &kernel::ExecReport, before: Vec<String>,
         .filter(|id| !after.iter().any(|item| item == *id))
         .cloned()
         .collect();
-    job.used_fallback = report.log.iter().any(|line| line.contains("回退"))
-        || report.message.contains("回退");
+    job.used_fallback =
+        report.log.iter().any(|line| line.contains("回退")) || report.message.contains("回退");
     if job.ops.is_empty() {
         job.ops = job_ops(&job.plan);
     }
