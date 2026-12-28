@@ -3,9 +3,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::input::{Input, InputContentType, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
@@ -19,7 +18,6 @@ use crate::api::{
     CascadeCatalog, CascadeOption, Course, CourseKind, CoursePage, CourseQuery, MajorOption,
     Session, TeachingClass, TimetableSlot, VolunteerItem, course_matches,
 };
-use crate::auth;
 use crate::health::Health;
 use crate::ipc::Snapshot;
 use crate::kernel;
@@ -74,8 +72,6 @@ enum FilterField {
 }
 
 pub(crate) struct AppView {
-    username: Entity<InputState>,
-    password: Entity<InputState>,
     search: Entity<InputState>,
     capacity: FilterSelect,
     conflict: FilterSelect,
@@ -97,8 +93,8 @@ pub(crate) struct AppView {
     busy: bool,
     loading_more: bool,
     pub(crate) mission_refreshing: bool,
-    remember_password: bool,
-    auto_login: bool,
+    login_open: bool,
+    login_dismissed: bool,
     boot_progress: f32,
     boot_stage: u8,
     pending_size: Option<Size<Pixels>>,
@@ -160,15 +156,6 @@ enum ConfirmAction {
 
 impl AppView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved = auth::store::load();
-        let username = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("学号");
-            if !saved.username.is_empty() {
-                state = state.default_value(saved.username.clone());
-            }
-            state
-        });
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("请输入关键字"));
         let capacity = filter_select(capacity_options(), "2", false, window, cx);
         let conflict = filter_select(conflict_options(), "2", false, window, cx);
@@ -279,6 +266,11 @@ impl AppView {
                         this.selected = snap.selected;
                         store::put_student(&snap.student);
                     }
+                    if this.server_health.logged_in {
+                        this.login_dismissed = false;
+                    } else if this.page == Page::Shell && !this.login_open && !this.login_dismissed {
+                        this.open_login_window(cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -286,8 +278,6 @@ impl AppView {
         })
         .detach();
         Self {
-            username,
-            password,
             search,
             capacity,
             conflict,
@@ -309,8 +299,8 @@ impl AppView {
             busy: false,
             loading_more: false,
             mission_refreshing: false,
-            remember_password: saved.remember_password,
-            auto_login: saved.auto_login,
+            login_open: false,
+            login_dismissed: false,
             boot_progress: 0.0,
             boot_stage: 0,
             pending_size: None,
@@ -371,18 +361,16 @@ impl AppView {
             }
             let _ = tx.send(BootEvent::Progress(72.0, "正在读取缓存".to_string()));
             match link::resume() {
-                Ok(snapshot) => {
+                Ok(snapshot)
+                    if link::health()
+                        .ok()
+                        .is_some_and(|health| health.logged_in) =>
+                {
                     let _ = tx.send(BootEvent::Progress(100.0, "已进入".to_string()));
                     let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
                 }
-                Err(_) => {
-                    if let Ok(snapshot) = link::snapshot() {
-                        let _ = tx.send(BootEvent::Progress(100.0, "已进入, 等待登录".to_string()));
-                        let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
-                    } else {
-                        let _ =
-                            tx.send(BootEvent::NeedLogin("已进入, 请登录后同步课程".to_string()));
-                    }
+                _ => {
+                    let _ = tx.send(BootEvent::NeedLogin("已进入, 请登录后同步课程".to_string()));
                 }
             }
         });
@@ -422,7 +410,9 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.status = err.into();
+                                this.login_dismissed = false;
                                 this.enter_shell(cx);
+                                this.open_login_window(cx);
                                 this.refresh_queue_async(cx);
                                 cx.notify();
                             })
@@ -486,44 +476,41 @@ impl AppView {
         self.open_nav(Nav::Manual(CourseKind::Recommend), cx);
     }
 
-    fn login(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let username = self.username.read(cx).value().to_string();
-        let password = self.password.read(cx).value().to_string();
-        if username.trim().is_empty() || password.is_empty() {
-            self.status = "请填写学号和密码".into();
-            cx.notify();
-            return;
-        }
-        let remember_password = self.remember_password;
-        let auto_login = self.auto_login;
-        self.busy = true;
-        self.status = "正在识别验证码并登录...".into();
+    pub(crate) fn finish_login(
+        &mut self,
+        snapshot: Snapshot,
+        latency: u128,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_open = false;
+        self.login_dismissed = false;
+        self.server_health.logged_in = true;
+        self.accept_snapshot(snapshot, latency, cx);
+        self.refresh_queue_async(cx);
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let started = Instant::now();
-                    rush::start_daemon()?;
-                    let snapshot =
-                        link::login(username.trim(), &password, remember_password, auto_login)?;
-                    Ok::<_, String>((snapshot, started.elapsed().as_millis()))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok((snapshot, latency)) => {
-                        this.accept_snapshot(snapshot, latency, cx);
-                        this.refresh_queue_async(cx);
-                    }
-                    Err(err) => this.status = err.into(),
-                }
-                cx.notify();
-            })
-            .ok();
+    }
+
+    pub(crate) fn login_window_closed(&mut self) {
+        self.login_open = false;
+        if !self.server_health.logged_in {
+            self.login_dismissed = true;
+        }
+    }
+
+    fn open_login_window(&mut self, cx: &mut Context<Self>) {
+        if self.login_open {
+            return;
+        }
+        self.login_open = true;
+        let host = cx.entity().downgrade();
+        let options = login_window_options(cx);
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let host_close = host.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = host_close.update(cx, |this, _| this.login_window_closed());
+                true
+            });
+            cx.new(|cx| super::login::LoginView::new(host, window, cx))
         })
         .detach();
     }
@@ -881,55 +868,6 @@ impl AppView {
             )
     }
 
-    fn login_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        GroupBox::new().fill().title("登录").child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().text_color(rgb(HINT)).child(
-                    "登录和操作已分开. 未登录或服务器离线时仍可查询缓存、添加和编辑监视任务",
-                ))
-                .child(Input::new(&self.username))
-                .child(
-                    Input::new(&self.password)
-                        .content_type(InputContentType::Password)
-                        .mask_toggle(),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_4()
-                        .child(
-                            Checkbox::new("remember-password")
-                                .label("记住密码")
-                                .checked(self.remember_password)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.remember_password = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("auto-login")
-                                .label("自动登录")
-                                .checked(self.auto_login)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.auto_login = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    Button::new("login")
-                        .primary()
-                        .label(if self.busy { "请稍候" } else { "登录" })
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
-                )
-                .child(div().text_color(rgb(HINT)).child(self.status.clone())),
-        )
-    }
-
     fn shell(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -1050,9 +988,6 @@ impl AppView {
             .p_5()
             .gap_3()
             .overflow_y_scroll();
-        if !self.server_health.logged_in {
-            page = page.child(self.login_card(cx));
-        }
         page.child(
             GroupBox::new().fill().title("高级").child(
                 div()
@@ -1842,8 +1777,9 @@ pub fn run() {
             ..TitleBar::window_options()
         };
         open_window(options, cx, |window, cx| {
-            window.on_window_should_close(cx, |_, _| {
+            window.on_window_should_close(cx, |_, cx| {
                 rush::stop_for_exit();
+                cx.quit();
                 true
             });
             cx.new(|cx| {
@@ -1854,6 +1790,21 @@ pub fn run() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+fn login_window_options(cx: &mut App) -> WindowOptions {
+    let mut options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(420.), px(320.)),
+            cx,
+        )),
+        ..TitleBar::window_options()
+    };
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("登录".into());
+    }
+    options
 }
 
 fn conflict_list(desc: &str) -> impl IntoElement {

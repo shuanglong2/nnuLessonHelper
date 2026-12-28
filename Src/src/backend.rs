@@ -22,10 +22,7 @@ pub fn handle(request: DaemonRequest) -> DaemonResponse {
         }
         DaemonRequest::Resume => match resume_live() {
             Ok(snapshot) => snapshot_ok(snapshot),
-            Err(err) => match cached_snapshot() {
-                Ok(snapshot) => snapshot_ok(snapshot),
-                Err(_) => DaemonResponse::err(err),
-            },
+            Err(err) => DaemonResponse::err(err),
         },
         DaemonRequest::Login {
             username,

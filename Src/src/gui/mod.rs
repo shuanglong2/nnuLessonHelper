@@ -1,6 +1,7 @@
 mod app;
 mod clip;
 mod graph;
+mod login;
 mod mission;
 mod quick;
 mod theme;

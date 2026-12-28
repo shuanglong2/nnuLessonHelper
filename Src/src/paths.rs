@@ -212,6 +212,13 @@ pub fn prepare_runtime() -> Result<PathBuf, String> {
     let dest = daemon_exe();
     let had_daemon = dest.is_file();
     if had_daemon && daemon_version_matches(&dest) {
+        if daemon_bytes_differ(&dest) {
+            if exe_running(&dest) {
+                terminate_exe(&dest);
+                let _ = wait_exe_gone(&dest, Duration::from_millis(3000));
+            }
+            let _ = clear_ipc_files();
+        }
         return prepare_daemon();
     }
     if exe_running(&dest) {
@@ -248,6 +255,13 @@ pub fn prepare_daemon() -> Result<PathBuf, String> {
         }
         Err(err) => Err(format!("释放 Daemon 失败: {err}")),
     }
+}
+
+fn daemon_bytes_differ(path: &Path) -> bool {
+    let Some(bytes) = EMBEDDED_DAEMON.get().copied() else {
+        return false;
+    };
+    fs::read(path).ok().as_deref() != Some(bytes)
 }
 
 fn daemon_version_matches(path: &Path) -> bool {

@@ -441,6 +441,7 @@ pub fn run_loop(once: bool) {
                         }
                         Err(err) => {
                             crate::log::write(&format!("重新登录失败: {err}"));
+                            freeze_jobs(&format!("等待登录: {err}"));
                             live = None;
                             clock.ready = false;
                             thread::sleep(Duration::from_millis(login_backoff_ms));
