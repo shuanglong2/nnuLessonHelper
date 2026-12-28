@@ -2245,10 +2245,9 @@ impl AppView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        div().text_color(rgb(TEXT)).child(format!(
-                                            "[{}] {}",
-                                            course.number, course.name
-                                        )),
+                                        div()
+                                            .text_color(rgb(TEXT))
+                                            .child(format!("[{}] {}", course.number, course.name)),
                                     )
                                     .when(course.selected, |this| {
                                         this.child(Tag::success().child("已选"))
