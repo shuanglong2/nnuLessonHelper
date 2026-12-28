@@ -3,12 +3,16 @@ mod model;
 mod operate;
 mod solver;
 
-pub use exec::{bind_plan_kinds, check_ready, execute, execute_rush, needs_kind_bind};
+pub use exec::{
+    bind_plan_kinds, check_ready, execute, execute_rush, execute_rush_quick, execute_watch,
+    needs_kind_bind,
+};
 pub use model::{
     Bundle, CourseNode, ExecReport, PathCost, Plan, PlanStep, Role, StepOp, Topology, WatchSpec,
 };
 pub use operate::{
-    OperateReq, cached_ids, operate, snapshot_ids, start_poller, stop_poller, with_job_stop,
+    OperateReq, cached_ids, job_stop_flag, operate, snapshot_ids, start_poller, stop_poller,
+    with_job_stop,
 };
 pub use solver::{QuickClass, parse_meetings, quick_topologies, simple_plan, solve};
 

@@ -20,6 +20,9 @@ const KEEPALIVE_MS: i64 = 30_000;
 const PREPARE_AHEAD_MS: i64 = 60_000;
 const FIRE_AHEAD_MS: i64 = 1_000;
 const RUSH_TAIL_MS: i64 = 10_000;
+const WATCH_IDLE_MS: u128 = 5_000;
+const WATCH_PEAK_MS: u128 = 1_000;
+const WATCH_PEAK_WINDOW_S: i64 = 30;
 
 pub fn ready() -> bool {
     true
@@ -136,10 +139,16 @@ fn tick(
     session: &Session,
     clock: &SchoolClock,
     watch_clock: &mut HashMap<String, u128>,
-) {
+) -> bool {
     let now_ms = clock.now_ms();
     let mut jobs = store::list_jobs();
-    jobs.sort_by_key(|job| job.created_at);
+    jobs.sort_by(|left, right| {
+        let left_rush = left.kind == JobKind::Rush;
+        let right_rush = right.kind == JobKind::Rush;
+        right_rush
+            .cmp(&left_rush)
+            .then(left.created_at.cmp(&right.created_at))
+    });
     for mut job in jobs {
         if let Some(fresh) = store::get_job(&job.id) {
             job = fresh;
@@ -169,19 +178,17 @@ fn tick(
             }
         }
         let open_at_ms = resolve_open_ms(&job, session);
-        if job.kind == JobKind::Rush && !clock.ready {
+        if (job.kind == JobKind::Rush || job.kind == JobKind::Watch) && !clock.ready {
             mark_waiting(&mut job, "正在同步选课系统时间");
             continue;
         }
         if job.kind == JobKind::Watch {
-            if let Some(open_at) = job.open_at
-                && now_ms + 5_000 < open_at * 1000
-            {
-                mark_waiting(&mut job, "等待开放, 将在开放前 5 秒开始");
+            if rush_holds_watch(session, clock) {
+                mark_waiting(&mut job, "抢课进行中, 监视稍后继续");
                 continue;
             }
             let spec = job.watch.clone().unwrap_or_default();
-            let interval = spec.interval_ms.max(500) as u128;
+            let interval = watch_interval_ms(now_ms);
             let stamp = now_millis();
             if watch_clock
                 .get(&job.id)
@@ -197,7 +204,11 @@ fn tick(
                 spec.require_capacity,
                 spec.require_conflict,
             ) {
-                mark_waiting(&mut job, &err);
+                if api::session_expired(&err) || err.contains("读取学籍失败") {
+                    mark_waiting(&mut job, "登录失效, 正在重新登录");
+                    return true;
+                }
+                mark_waiting(&mut job, &watch_wait_message(&err, interval));
                 continue;
             }
         } else if let Some(open_at_ms) = open_at_ms {
@@ -225,7 +236,7 @@ fn tick(
         job.message = if job.kind == JobKind::Rush {
             "按选课系统时间开始抢课".to_string()
         } else {
-            "Kernel 正在执行".to_string()
+            "目标已空闲, 开始执行".to_string()
         };
         mark_ops_running(&mut job);
         store::put_job(&job);
@@ -239,10 +250,9 @@ fn tick(
             );
             continue;
         }
-        let report = kernel::execute(school, session, &job.plan);
-        finish_job(job, report, clock, open_at_ms);
-        return;
+        spawn_watch_job(job, school.clone(), session.clone());
     }
+    false
 }
 
 pub fn request_stop() {
@@ -258,6 +268,7 @@ pub fn run_loop(once: bool) {
     let mut watch_clock = HashMap::new();
     let mut clock = SchoolClock::new();
     let mut last_keepalive = 0i64;
+    let mut last_watch_refresh = 0i64;
     let mut aligned_open: Option<i64> = None;
     let mut aligned_edge = false;
     loop {
@@ -277,6 +288,7 @@ pub fn run_loop(once: bool) {
                         }
                     } else if clock.ready {
                         let _ = backend::store_live_pair(school.clone(), session.clone());
+                        backend::persist_live_cookies();
                     }
                     if !lost {
                         let rush_open = next_rush_open_ms(session);
@@ -313,27 +325,52 @@ pub fn run_loop(once: bool) {
                                     aligned_edge = true;
                                 }
                             }
-                        } else if !rush_busy()
-                            && clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS
-                        {
-                            if let Err(err) = clock.sync(school, session) {
-                                eprintln!("同步选课系统时间失败: {err}");
-                                if api::session_expired(&err) || err.contains("读取学籍失败")
-                                {
-                                    lost = true;
-                                }
-                            }
-                            if !lost {
-                                let _ = backend::store_live_pair(school.clone(), session.clone());
-                                match school.keepalive(&session.student, &session.token) {
-                                    Ok(()) => last_keepalive = clock.now_ms(),
-                                    Err(err) if api::session_expired(&err) => {
-                                        eprintln!("保活发现登录失效, 正在重新登录");
+                        } else {
+                            if watch_waiting()
+                                && !rush_busy()
+                                && clock.now_ms().saturating_sub(last_watch_refresh) >= 5_000
+                            {
+                                if let Err(err) = school.refresh_student(session) {
+                                    eprintln!("监视刷新学籍失败: {err}");
+                                    if api::session_expired(&err) || err.contains("读取学籍失败")
+                                    {
                                         lost = true;
                                     }
-                                    Err(err) => {
-                                        eprintln!("保活失败: {err}");
-                                        last_keepalive = clock.now_ms();
+                                } else {
+                                    last_watch_refresh = clock.now_ms();
+                                    let _ =
+                                        backend::store_live_pair(school.clone(), session.clone());
+                                    backend::persist_live_cookies();
+                                }
+                            }
+                            if !lost
+                                && !rush_busy()
+                                && clock.now_ms().saturating_sub(last_keepalive) >= KEEPALIVE_MS
+                            {
+                                if let Err(err) = clock.sync(school, session) {
+                                    eprintln!("同步选课系统时间失败: {err}");
+                                    if api::session_expired(&err) || err.contains("读取学籍失败")
+                                    {
+                                        lost = true;
+                                    }
+                                }
+                                if !lost {
+                                    let _ =
+                                        backend::store_live_pair(school.clone(), session.clone());
+                                    backend::persist_live_cookies();
+                                    match school.keepalive(&session.student, &session.token) {
+                                        Ok(()) => {
+                                            last_keepalive = clock.now_ms();
+                                            backend::persist_live_cookies();
+                                        }
+                                        Err(err) if api::session_expired(&err) => {
+                                            eprintln!("保活发现登录失效, 正在重新登录");
+                                            lost = true;
+                                        }
+                                        Err(err) => {
+                                            eprintln!("保活失败: {err}");
+                                            last_keepalive = clock.now_ms();
+                                        }
                                     }
                                 }
                             }
@@ -344,12 +381,14 @@ pub fn run_loop(once: bool) {
                             let now_ms = clock.now_ms();
                             now_ms >= open - PREPARE_AHEAD_MS && now_ms < open + RUSH_TAIL_MS
                         });
-                        if preparing || rush_busy() {
+                        if preparing || rush_busy() || watch_busy() {
                             kernel::start_poller();
                         } else {
                             kernel::stop_poller();
                         }
-                        tick(school, session, &clock, &mut watch_clock);
+                        if tick(school, session, &clock, &mut watch_clock) {
+                            lost = true;
+                        }
                     }
                 }
                 if lost {
@@ -465,6 +504,16 @@ fn resolve_open_ms(job: &Job, session: &Session) -> Option<i64> {
     }
 }
 
+fn rush_holds_watch(session: &Session, clock: &SchoolClock) -> bool {
+    if rush_busy() {
+        return true;
+    }
+    next_rush_open_ms(session).is_some_and(|open| {
+        let now_ms = clock.now_ms();
+        now_ms >= open - PREPARE_AHEAD_MS && now_ms < open + RUSH_TAIL_MS
+    })
+}
+
 fn next_rush_open_ms(session: &Session) -> Option<i64> {
     store::list_jobs()
         .into_iter()
@@ -494,6 +543,13 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
 fn loop_wait(clock: &SchoolClock, session: Option<&Session>) -> Duration {
     if rush_busy() {
         return Duration::from_millis(20);
+    }
+    if watch_waiting() {
+        return if watch_peak(clock.now_ms()) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(1)
+        };
     }
     let Some(session) = session else {
         return Duration::from_secs(5);
@@ -527,8 +583,14 @@ fn mark_waiting(job: &mut Job, message: &str) -> bool {
 fn recover_interrupted() {
     for mut job in store::list_jobs() {
         if job.status == JobStatus::Running {
-            job.status = JobStatus::Failed;
-            job.message = "上次执行中断, 课表可能已部分变更, 请先核对课程页再重新入队".to_string();
+            if job.kind == JobKind::Watch {
+                job.status = JobStatus::Waiting;
+                job.message = "上次监视执行中断, 已继续监视, 请核对课表".to_string();
+            } else {
+                job.status = JobStatus::Failed;
+                job.message =
+                    "上次执行中断, 课表可能已部分变更, 请先核对课程页再重新入队".to_string();
+            }
             store::put_job(&job);
         }
     }
@@ -641,7 +703,11 @@ fn spawn_rush_job(
             _ => now_ms,
         };
         let report = kernel::with_job_stop(flag, || {
-            kernel::execute_rush(&school, &session, &job.plan, offset_ms, anchor_ms)
+            if job.is_quick() {
+                kernel::execute_rush_quick(&school, &session, &job.plan, offset_ms, anchor_ms)
+            } else {
+                kernel::execute_rush(&school, &session, &job.plan, offset_ms, anchor_ms)
+            }
         });
         let after = kernel::snapshot_ids(&school, &session);
         let mut job = store::get_job(&job.id).unwrap_or(job);
@@ -649,26 +715,6 @@ fn spawn_rush_job(
         store::put_job(&job);
         clear_running(&job.id);
     });
-}
-
-fn finish_job(
-    mut job: Job,
-    report: kernel::ExecReport,
-    clock: &SchoolClock,
-    open_at_ms: Option<i64>,
-) {
-    job.log = report.log.clone();
-    job.message = report.message.clone();
-    job.status = if report.ok {
-        JobStatus::Succeeded
-    } else if (job.kind == JobKind::Watch && watch_retry(&report.message))
-        || (job.kind == JobKind::Rush && rush_retry(&report.message, clock, open_at_ms))
-    {
-        JobStatus::Waiting
-    } else {
-        JobStatus::Failed
-    };
-    store::put_job(&job);
 }
 
 fn apply_report(
@@ -746,40 +792,100 @@ fn apply_report(
     }
 }
 
-fn rush_retry(message: &str, clock: &SchoolClock, open_at_ms: Option<i64>) -> bool {
-    if crate::api::fatal(message) || message.contains("超过开放时间") {
-        return false;
-    }
-    if message.contains("缺少课程") || message.contains("计划不可执行") {
-        return false;
-    }
-    let Some(open_at_ms) = open_at_ms else {
-        return crate::api::retryable(message) || crate::api::inconclusive(message);
-    };
-    clock.now_ms() <= open_at_ms + RUSH_TAIL_MS
-        && (crate::api::retryable(message)
-            || crate::api::inconclusive(message)
-            || message.contains("读取当前课表失败")
-            || message.contains("读取已选"))
-}
-
 fn watch_retry(message: &str) -> bool {
     if message.contains("回退未完全成功") {
         return false;
     }
-    crate::api::retryable(message)
+    crate::api::session_expired(message)
+        || crate::api::retryable(message)
         || crate::api::inconclusive(message)
         || [
             "已满",
             "冲突",
             "尚未开放",
+            "当前轮次不可选",
             "不可选",
             "读取当前课表失败",
             "读取已选",
             "请核对已选",
+            "读取学籍失败",
+            "读取课容量失败",
+            "退课前待抢班已无空位",
+            "当前已满",
+            "任务已停止",
+            "请稍后核对已选",
         ]
         .iter()
         .any(|item| message.contains(item))
+}
+
+fn watch_interval_ms(now_ms: i64) -> u128 {
+    if watch_peak(now_ms) {
+        WATCH_PEAK_MS
+    } else {
+        WATCH_IDLE_MS
+    }
+}
+
+fn watch_peak(now_ms: i64) -> bool {
+    let tod = (now_ms / 1000 + 8 * 3600).rem_euclid(86400);
+    let half = tod.rem_euclid(1800);
+    half <= WATCH_PEAK_WINDOW_S || half >= 1800 - WATCH_PEAK_WINDOW_S
+}
+
+fn watch_wait_message(err: &str, interval_ms: u128) -> String {
+    format!("{err}, {} 秒后再检查", interval_ms / 1000)
+}
+
+fn watch_waiting() -> bool {
+    store::list_jobs().into_iter().any(|job| {
+        job.kind == JobKind::Watch
+            && matches!(job.status, JobStatus::Queued | JobStatus::Waiting | JobStatus::Running)
+    })
+}
+
+fn watch_busy() -> bool {
+    store::list_jobs()
+        .into_iter()
+        .any(|job| job.kind == JobKind::Watch && job.status == JobStatus::Running)
+        || RUNNING
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|set| {
+                    set.iter()
+                        .any(|id| id.starts_with(JobKind::Watch.label()))
+                })
+            })
+            .unwrap_or(false)
+}
+
+fn spawn_watch_job(job: Job, school: School, session: Session) {
+    mark_running(&job.id);
+    let flag = job_flag(&job.id);
+    flag.store(false, Ordering::SeqCst);
+    thread::spawn(move || {
+        kernel::start_poller();
+        let (school, session) = backend::live_pair().unwrap_or((school, session));
+        let before = kernel::snapshot_ids(&school, &session);
+        let report =
+            kernel::with_job_stop(flag, || kernel::execute_watch(&school, &session, &job.plan));
+        let after = kernel::snapshot_ids(&school, &session);
+        let mut job = store::get_job(&job.id).unwrap_or(job);
+        apply_report(&mut job, &report, before, after, 0, None);
+        if !report.ok && watch_retry(&report.message) {
+            job.status = JobStatus::Waiting;
+            job.message = format!("{}, 稍后继续监视", report.message);
+            for op in &mut job.ops {
+                if op.status != OpStatus::Succeeded {
+                    op.status = OpStatus::Waiting;
+                    op.message = "等待下次监视".to_string();
+                }
+            }
+        }
+        store::put_job(&job);
+        clear_running(&job.id);
+    });
 }
 
 fn now_millis() -> u128 {

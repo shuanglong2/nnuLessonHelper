@@ -180,7 +180,7 @@ impl SolveView {
                             })),
                     ),
             )
-            .child(self.when.clone())
+            .when(self.kind != JobKind::Watch, |this| this.child(self.when.clone()))
             .when(self.kind == JobKind::Watch, |this| {
                 this.child(
                     div()
@@ -1316,18 +1316,22 @@ impl SolveView {
     }
 
     fn finish_enqueue(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
-        let open_at = match self.when.read(cx).open_at(cx) {
-            Ok(stamp) => Some(stamp),
-            Err(err) => {
-                self.status = err.into();
-                cx.notify();
-                return;
+        let open_at = if self.kind == JobKind::Watch {
+            None
+        } else {
+            match self.when.read(cx).open_at(cx) {
+                Ok(stamp) => Some(stamp),
+                Err(err) => {
+                    self.status = err.into();
+                    cx.notify();
+                    return;
+                }
             }
         };
         let watch = (self.kind == JobKind::Watch).then_some(WatchSpec {
             require_capacity: self.watch_capacity,
             require_conflict: self.watch_conflict,
-            interval_ms: 2000,
+            interval_ms: 5000,
         });
         match link::enqueue(self.kind, plan, watch, open_at) {
             Ok(_) => {

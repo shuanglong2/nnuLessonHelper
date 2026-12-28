@@ -35,6 +35,10 @@ fn current_stop() -> Arc<AtomicBool> {
     })
 }
 
+pub fn job_stop_flag() -> Arc<AtomicBool> {
+    current_stop()
+}
+
 struct HeldState {
     ids: Vec<String>,
     ready: bool,
@@ -174,11 +178,8 @@ fn operate_with_stop(req: OperateReq<'_>, stop: Arc<AtomicBool>) -> Result<(), S
                         set_fail(&failed, err);
                         break;
                     }
-                    Err(err)
-                        if api::fatal(&err)
-                            && !(conflict_retry && err.contains("冲突"))
-                            && !transient_rush(&err) =>
-                    {
+                    Err(err) if err.contains("冲突") && conflict_retry => {}
+                    Err(err) if api::fatal(&err) && !transient_rush(&err) => {
                         set_fail(&failed, err);
                         break;
                     }
@@ -251,10 +252,7 @@ fn hard_stop(message: &str) -> bool {
 }
 
 fn transient_rush(message: &str) -> bool {
-    message.contains("已满")
-        || message.contains("冲突")
-        || message.contains("不在可选教学班")
-        || api::not_open(message)
+    message.contains("已满") || message.contains("不在可选教学班") || api::not_open(message)
 }
 
 fn live_or(school: &School, session: &Session) -> (School, Session) {

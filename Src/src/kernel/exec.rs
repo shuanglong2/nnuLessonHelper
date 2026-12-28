@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,7 @@ pub fn execute_rush(
         Pace::Rush {
             offset_ms,
             deadline_ms: open_at_ms + 10_000,
+            ignore_conflict: false,
         },
     )
 }
@@ -30,26 +33,192 @@ pub fn execute(school: &School, session: &Session, plan: &Plan) -> ExecReport {
     execute_with(school, session, plan, Pace::Normal)
 }
 
+pub fn execute_watch(school: &School, session: &Session, plan: &Plan) -> ExecReport {
+    let (school, session) = live_session(school, session);
+    execute_with(&school, &session, plan, Pace::Watch)
+}
+
+pub fn execute_rush_quick(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    offset_ms: i64,
+    open_at_ms: i64,
+) -> ExecReport {
+    let mut log = Vec::new();
+    if !plan.success {
+        return ExecReport {
+            ok: false,
+            message: if plan.error.is_empty() {
+                "计划不可执行".to_string()
+            } else {
+                plan.error.clone()
+            },
+            log,
+        };
+    }
+    let mut plan = plan.clone();
+    if let Err(err) = bind_plan_kinds(&mut plan) {
+        return ExecReport {
+            ok: false,
+            message: err,
+            log,
+        };
+    }
+    let pace = Pace::Rush {
+        offset_ms,
+        deadline_ms: open_at_ms + 10_000,
+        ignore_conflict: true,
+    };
+    let drops: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.op == StepOp::Delete)
+        .map(|step| step.teaching_class_id.clone())
+        .collect();
+    let adds: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.op == StepOp::Add)
+        .map(|step| step.teaching_class_id.clone())
+        .collect();
+    let add_ok = AtomicBool::new(adds.is_empty());
+    let drop_err = Mutex::new(None::<String>);
+    let add_err = Mutex::new(None::<String>);
+    let stop = crate::kernel::job_stop_flag();
+    thread::scope(|scope| {
+        for teaching_class_id in &drops {
+            let drop_err = &drop_err;
+            let stop = stop.clone();
+            scope.spawn(|| {
+                crate::kernel::with_job_stop(stop, || {
+                    if let Err(err) = kernel_drop(school, session, teaching_class_id, pace)
+                        && let Ok(mut slot) = drop_err.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(err);
+                    }
+                });
+            });
+        }
+        for teaching_class_id in &adds {
+            let add_err = &add_err;
+            let add_ok = &add_ok;
+            let plan = &plan;
+            let adds = &adds;
+            let stop = stop.clone();
+            scope.spawn(|| {
+                crate::kernel::with_job_stop(stop, || {
+                    match add_class(school, session, plan, teaching_class_id, pace) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            if let Ok(mut slot) = add_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                        }
+                    }
+                    let held = crate::kernel::snapshot_ids(school, session);
+                    if adds
+                        .iter()
+                        .all(|id| held.iter().any(|item| item.eq_ignore_ascii_case(id)))
+                    {
+                        add_ok.store(true, Ordering::SeqCst);
+                    }
+                });
+            });
+        }
+        if !adds.is_empty() {
+            let add_ok = &add_ok;
+            let adds = &adds;
+            let stop = stop.clone();
+            scope.spawn(|| {
+                while !pace.expired()
+                    && !stop.load(Ordering::SeqCst)
+                    && !add_ok.load(Ordering::SeqCst)
+                {
+                    let held = crate::kernel::cached_ids().unwrap_or_default();
+                    if !held.is_empty()
+                        && adds
+                            .iter()
+                            .all(|id| held.iter().any(|item| item.eq_ignore_ascii_case(id)))
+                    {
+                        add_ok.store(true, Ordering::SeqCst);
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+    });
+    stop.store(false, Ordering::SeqCst);
+    let held = crate::kernel::snapshot_ids(school, session);
+    let adds_done = adds
+        .iter()
+        .all(|id| held.iter().any(|item| item.eq_ignore_ascii_case(id)));
+    let drops_done = drops
+        .iter()
+        .all(|id| !held.iter().any(|item| item.eq_ignore_ascii_case(id)));
+    if !drops.is_empty() {
+        log.push(format!("退课并行提交: {}", drops.join(", ")));
+    }
+    if !adds.is_empty() {
+        log.push(format!("选课并行提交: {}", adds.join(", ")));
+    }
+    if (!adds.is_empty() && adds_done) || (adds.is_empty() && drops_done) {
+        return ExecReport {
+            ok: true,
+            message: format!("{} 执行完成", plan.name),
+            log,
+        };
+    }
+    let message = add_err
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| drop_err.lock().ok().and_then(|guard| guard.clone()))
+        .unwrap_or_else(|| {
+            if adds.is_empty() {
+                "截止前仍未确认已退".to_string()
+            } else {
+                "截止前仍未确认已选".to_string()
+            }
+        });
+    ExecReport {
+        ok: false,
+        message,
+        log,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Pace {
     Normal,
-    Rush { offset_ms: i64, deadline_ms: i64 },
+    Watch,
+    Rush {
+        offset_ms: i64,
+        deadline_ms: i64,
+        ignore_conflict: bool,
+    },
 }
 
 impl Pace {
     fn retry_wait(self) -> Duration {
         match self {
-            Self::Normal => RETRY_WAIT,
+            Self::Normal | Self::Watch => RETRY_WAIT,
             Self::Rush { .. } => Duration::from_millis(50),
         }
     }
 
     fn expired(self) -> bool {
         match self {
-            Self::Normal => false,
+            Self::Normal | Self::Watch => false,
             Self::Rush {
                 offset_ms,
                 deadline_ms,
+                ..
             } => local_ms() + offset_ms > deadline_ms,
         }
     }
@@ -58,16 +227,30 @@ impl Pace {
         matches!(self, Self::Rush { .. })
     }
 
+    fn watch(self) -> bool {
+        matches!(self, Self::Watch)
+    }
+
+    fn ignore_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::Rush {
+                ignore_conflict: true,
+                ..
+            }
+        )
+    }
+
     fn offset_ms(self) -> i64 {
         match self {
-            Self::Normal => 0,
+            Self::Normal | Self::Watch => 0,
             Self::Rush { offset_ms, .. } => offset_ms,
         }
     }
 
     fn deadline_ms(self) -> Option<i64> {
         match self {
-            Self::Normal => None,
+            Self::Normal | Self::Watch => None,
             Self::Rush { deadline_ms, .. } => Some(deadline_ms),
         }
     }
@@ -166,10 +349,24 @@ fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> 
         }
     };
     for (index, step) in plan.steps.iter().enumerate() {
+        if stopped() {
+            return ExecReport {
+                ok: false,
+                message: "任务已停止".to_string(),
+                log,
+            };
+        }
         match run_step(school, session, plan, step, &mut held, &mut log, pace) {
             Ok(()) => {}
             Err(err) => {
                 log.push(format!("第 {} 步失败: {err}", index + 1));
+                if stopped() || err.contains("任务已停止") {
+                    return ExecReport {
+                        ok: false,
+                        message: "任务已停止".to_string(),
+                        log,
+                    };
+                }
                 if step.op == StepOp::Add {
                     match try_failover(school, session, plan, step, &mut held, &mut log, pace) {
                         Failover::Grab => continue,
@@ -222,13 +419,13 @@ pub fn check_ready(
     if !phase::batch_started(&session.student) {
         return Err("选课尚未开放".to_string());
     }
-    let held = snapshot_retry(school, session, Pace::Normal)?;
+    let held = snapshot_retry(school, session, Pace::Watch)?;
     if SelectPhase::of(&session.student) == SelectPhase::Direct && require_capacity {
         for id in grab_ids(plan) {
             if held.iter().any(|item| item == &id) {
                 continue;
             }
-            if !class_free_retry(school, session, &id)? {
+            if !class_free_retry(school, session, &id, Pace::Watch)? {
                 return Err(format!("{id} 当前已满"));
             }
         }
@@ -308,6 +505,7 @@ fn run_step(
                 && let Err(err) =
                     school.can_choose(&session.student, &session.token, &step.teaching_class_id)
                 && err.contains("冲突")
+                && !(pace.watch() && !conflict_unresolved(plan, held, &step.teaching_class_id))
             {
                 return Err(err);
             }
@@ -320,7 +518,7 @@ fn run_step(
                 return Ok(());
             }
             if !pace.rush() {
-                recheck_before_delete(school, session, plan, &step.teaching_class_id)?;
+                recheck_before_delete(school, session, plan, &step.teaching_class_id, pace)?;
             }
             kernel_drop(school, session, &step.teaching_class_id, pace)?;
             refresh_held(
@@ -500,6 +698,7 @@ fn recheck_before_delete(
     session: &Session,
     plan: &Plan,
     dropping: &str,
+    pace: Pace,
 ) -> Result<(), String> {
     if SelectPhase::of(&session.student) != SelectPhase::Direct {
         return Ok(());
@@ -530,10 +729,17 @@ fn recheck_before_delete(
     if grabs.is_empty() {
         return Ok(());
     }
+    let mut last_err = None;
     for id in grabs {
-        if let Ok(true) = class_free_retry(school, session, &id) {
-            return Ok(());
+        match class_free_retry(school, session, &id, pace) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) if api::session_expired(&err) => return Err(err),
+            Err(err) => last_err = Some(err),
         }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
     }
     Err(format!("{dropping} 退课前待抢班已无空位"))
 }
@@ -545,17 +751,25 @@ fn wait_free(
     pace: Pace,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let budget = wait_budget(pace);
     loop {
+        if stopped() {
+            return Err("任务已停止".to_string());
+        }
         match school.class_free(&session.student, &session.token, teaching_class_id) {
             Ok(true) => return Ok(()),
-            Ok(false) if !pace.expired() && started.elapsed() < TRANSIENT_LIMIT => {
+            Ok(false) if pace.watch() => {
+                return Err(format!("{teaching_class_id} 当前已满"));
+            }
+            Ok(false) if !pace.expired() && started.elapsed() < budget => {
                 thread::sleep(pace.retry_wait());
             }
             Ok(false) => return Err(format!("{teaching_class_id} 已满, 不能开始退课")),
+            Err(err) if api::session_expired(&err) => return Err(err),
             Err(err)
                 if (api::retryable(&err) || api::inconclusive(&err))
                     && !pace.expired()
-                    && started.elapsed() < TRANSIENT_LIMIT =>
+                    && started.elapsed() < budget =>
             {
                 thread::sleep(pace.retry_wait());
             }
@@ -607,7 +821,7 @@ fn add_class(
                 Err(_) => thread::sleep(Duration::from_millis(50)),
             }
         };
-        let conflict_retry = plan.steps.iter().any(|step| step.op == StepOp::Delete);
+        let conflict_retry = pace.ignore_conflict();
         return crate::kernel::operate(crate::kernel::OperateReq {
             school,
             session,
@@ -620,7 +834,21 @@ fn add_class(
             conflict_retry,
         });
     }
+    if pace.watch() {
+        return watch_add(
+            school,
+            session,
+            teaching_class_id,
+            kind,
+            preset_test,
+            need_test,
+            pace,
+        );
+    }
     loop {
+        if stopped() {
+            return Err("任务已停止".to_string());
+        }
         if !api::not_open(&last_err) && holds_now(school, session, teaching_class_id, pace) {
             return Ok(());
         }
@@ -715,7 +943,13 @@ fn kernel_drop(
         })?;
         return Ok("已不在课表".to_string());
     }
+    if pace.watch() {
+        return watch_drop(school, session, teaching_class_id, pace);
+    }
     loop {
+        if stopped() {
+            return Err("任务已停止".to_string());
+        }
         if !api::not_open(&last_err) && dropped_now(school, session, teaching_class_id, pace) {
             return Ok("已不在课表".to_string());
         }
@@ -806,6 +1040,7 @@ fn snapshot_retry_for(
     loop {
         match snapshot(school, session) {
             Ok(ids) => return Ok(ids),
+            Err(err) if api::session_expired(&err) => return Err(err),
             Err(err) => {
                 if pace.expired() || started.elapsed() >= budget {
                     return Err(err);
@@ -819,6 +1054,8 @@ fn snapshot_retry_for(
 fn snapshot_budget(pace: Pace) -> Duration {
     if pace.rush() {
         Duration::from_millis(800)
+    } else if pace.watch() {
+        Duration::from_secs(3)
     } else {
         TRANSIENT_LIMIT
     }
@@ -827,6 +1064,8 @@ fn snapshot_budget(pace: Pace) -> Duration {
 fn start_budget(pace: Pace) -> Duration {
     if pace.rush() {
         Duration::from_millis(1500)
+    } else if pace.watch() {
+        Duration::from_secs(4)
     } else {
         TRANSIENT_LIMIT
     }
@@ -932,14 +1171,21 @@ fn class_free_retry(
     school: &School,
     session: &Session,
     teaching_class_id: &str,
+    pace: Pace,
 ) -> Result<bool, String> {
     let started = Instant::now();
+    let budget = if pace.watch() {
+        Duration::from_secs(3)
+    } else {
+        TRANSIENT_LIMIT
+    };
     loop {
         match school.class_free(&session.student, &session.token, teaching_class_id) {
             Ok(free) => return Ok(free),
+            Err(err) if api::session_expired(&err) => return Err(err),
             Err(err)
                 if (api::retryable(&err) || api::inconclusive(&err))
-                    && started.elapsed() < TRANSIENT_LIMIT =>
+                    && started.elapsed() < budget =>
             {
                 thread::sleep(RETRY_WAIT);
             }
@@ -948,12 +1194,161 @@ fn class_free_retry(
     }
 }
 
+fn watch_add(
+    school: &School,
+    session: &Session,
+    teaching_class_id: &str,
+    kind: crate::api::CourseKind,
+    preset_test: Option<String>,
+    need_test: bool,
+    pace: Pace,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let mut last_err = String::new();
+    loop {
+        if stopped() {
+            return Err("任务已停止".to_string());
+        }
+        let (school, session) = live_session(school, session);
+        if holds_now(&school, &session, teaching_class_id, pace) {
+            return Ok(());
+        }
+        let test_id = if let Some(id) = preset_test.clone() {
+            Some(id)
+        } else if need_test {
+            match school.pick_test_class(
+                &session.student,
+                &session.token,
+                kind,
+                teaching_class_id,
+            ) {
+                Ok(id) => id,
+                Err(err) if api::session_expired(&err) => return Err(err),
+                Err(err) if keep_trying(&err, pace, started) => {
+                    last_err = err;
+                    thread::sleep(pace.retry_wait());
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        match school.fire_add(
+            &session.student,
+            &session.token,
+            kind,
+            teaching_class_id,
+            test_id.as_deref(),
+        ) {
+            Ok(()) => {}
+            Err(err) if api::already_held(&err) => return Ok(()),
+            Err(err) if api::session_expired(&err) => return Err(err),
+            Err(err) if api::fatal(&err) => {
+                if holds_now(&school, &session, teaching_class_id, pace) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Err(err) => last_err = err,
+        }
+        if wait_held(&school, &session, teaching_class_id, pace) {
+            return Ok(());
+        }
+        if !keep_trying(
+            if last_err.is_empty() {
+                "提交已发出"
+            } else {
+                &last_err
+            },
+            pace,
+            started,
+        ) {
+            return Err(if last_err.is_empty() {
+                "处理中, 请稍后核对已选结果".to_string()
+            } else {
+                last_err
+            });
+        }
+        thread::sleep(pace.retry_wait());
+    }
+}
+
+fn watch_drop(
+    school: &School,
+    session: &Session,
+    teaching_class_id: &str,
+    pace: Pace,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let mut last_err = String::new();
+    loop {
+        if stopped() {
+            return Err("任务已停止".to_string());
+        }
+        let (school, session) = live_session(school, session);
+        if dropped_now(&school, &session, teaching_class_id, pace) {
+            return Ok("已不在课表".to_string());
+        }
+        match school.fire_drop(&session.student, &session.token, teaching_class_id) {
+            Ok(()) => {}
+            Err(err) if api::already_dropped(&err) => return Ok("已不在课表".to_string()),
+            Err(err) if api::session_expired(&err) => return Err(err),
+            Err(err) if api::fatal(&err) && !api::retryable(&err) => {
+                if dropped_now(&school, &session, teaching_class_id, pace) {
+                    return Ok("已不在课表".to_string());
+                }
+                return Err(err);
+            }
+            Err(err) => last_err = err,
+        }
+        if wait_dropped(&school, &session, teaching_class_id, pace) {
+            return Ok("已不在课表".to_string());
+        }
+        if !keep_trying(
+            if last_err.is_empty() {
+                "提交已发出"
+            } else {
+                &last_err
+            },
+            pace,
+            started,
+        ) {
+            return Err(if last_err.is_empty() {
+                "处理中, 请稍后核对已选结果".to_string()
+            } else {
+                last_err
+            });
+        }
+        thread::sleep(pace.retry_wait());
+    }
+}
+
+fn live_session(school: &School, session: &Session) -> (School, Session) {
+    crate::backend::live_pair().unwrap_or_else(|| (school.clone(), session.clone()))
+}
+
+fn wait_budget(pace: Pace) -> Duration {
+    if pace.watch() {
+        Duration::from_secs(3)
+    } else {
+        TRANSIENT_LIMIT
+    }
+}
+
+fn stopped() -> bool {
+    crate::kernel::job_stop_flag().load(Ordering::SeqCst)
+}
+
 fn keep_trying(err: &str, pace: Pace, started: Instant) -> bool {
-    if api::fatal(err) {
+    if stopped() || api::fatal(err) {
         return false;
     }
     if pace.rush() {
         return !pace.expired();
+    }
+    if pace.watch() {
+        return started.elapsed() < Duration::from_secs(8);
     }
     started.elapsed() < TRANSIENT_LIMIT
 }

@@ -258,7 +258,7 @@ impl AppView {
             .child(div().text_color(rgb(HINT)).child(format!(
                 "目标 [{}]    {}    {} 步",
                 job.plan.target.join(", "),
-                open_at_label(job.open_at),
+                job_time_label(&job),
                 job.plan.steps.len()
             )))
             .child(steps)
@@ -407,6 +407,13 @@ fn status_tag(status: JobStatus) -> Tag {
         JobStatus::Failed => Tag::danger().child(status.label()),
         JobStatus::Cancelled => Tag::secondary().child(status.label()),
     }
+}
+
+fn job_time_label(job: &Job) -> String {
+    if job.kind == JobKind::Watch {
+        return "监视: 空闲后执行, 平时 5 秒, 整点半点前后 30 秒改为 1 秒".to_string();
+    }
+    open_at_label(job.open_at)
 }
 
 fn open_at_label(open_at: Option<i64>) -> String {

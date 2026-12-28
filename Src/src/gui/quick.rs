@@ -122,18 +122,22 @@ impl QuickView {
             cx.notify();
             return;
         }
-        let open_at = match self.when.read(cx).open_at(cx) {
-            Ok(stamp) => Some(stamp),
-            Err(err) => {
-                self.status = err.into();
-                cx.notify();
-                return;
+        let open_at = if self.kind == JobKind::Watch {
+            None
+        } else {
+            match self.when.read(cx).open_at(cx) {
+                Ok(stamp) => Some(stamp),
+                Err(err) => {
+                    self.status = err.into();
+                    cx.notify();
+                    return;
+                }
             }
         };
         let watch = (self.kind == JobKind::Watch).then_some(WatchSpec {
             require_capacity: self.watch_capacity,
             require_conflict: self.watch_conflict,
-            interval_ms: 2000,
+            interval_ms: 5000,
         });
         self.finish_enqueue(plan, watch, open_at, window, cx);
     }
@@ -285,7 +289,7 @@ impl Render for QuickView {
                         false,
                         cx,
                     ))
-                    .child(self.when.clone())
+                    .when(self.kind != JobKind::Watch, |this| this.child(self.when.clone()))
                     .when(self.kind == JobKind::Watch, |this| {
                         this.child(
                             div()

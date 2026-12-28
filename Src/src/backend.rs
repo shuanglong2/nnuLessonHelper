@@ -182,7 +182,14 @@ pub fn relogin() -> Result<(School, Session), String> {
     clear_live();
     let (school, session) = auth::resume()?;
     store_live(school.clone(), session.clone())?;
+    persist_live_cookies();
     Ok((school, session))
+}
+
+pub fn persist_live_cookies() {
+    if let Some((school, session)) = live_pair() {
+        let _ = auth::store::refresh_session(&school, &session);
+    }
 }
 
 fn snapshot_ok(snapshot: Snapshot) -> DaemonResponse {
