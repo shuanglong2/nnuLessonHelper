@@ -64,7 +64,7 @@ Src/src/
 
 ## 编译
 
-本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 更新服务在本仓库 `Server`, 与 OCR 同机, 用非 root 账户监听 `17892`. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 分别编译 `Lancher.exe`、`Helper.exe` 和 `Daemon.exe`, 再用 UPX `--best --lzma` 压缩后发布. 下载后覆盖 `Publish`, 并把压缩后的 `Helper.exe` 与 `Daemon.exe` 放到更新服务目录. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
+本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 更新服务在本仓库 `Server`, 与 OCR 同机, 用非 root 账户监听 `17892`. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 分别编译 `Lancher.exe`、`Helper.exe` 和 `Daemon.exe`, 再用 UPX `--best --lzma` 压缩后发布. 下载后覆盖 `Publish`, 用 `Res` 里的 RSA 私钥对压缩后的 `Helper.exe` 与 `Daemon.exe` 签名, 再把这两个文件和对应 `.sig` 放到更新服务目录. 私钥只留在本机 `Res`, 不进仓库, 也不上服务器. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
 ## OCR HTTP
 
@@ -76,8 +76,8 @@ Src/src/
 ## 更新 HTTP
 
 - `GET /ping`
-- `GET /hashes`, 返回 Helper.exe 与 Daemon.exe 的 SHA-256
-- `GET /Helper.exe`
-- `GET /Daemon.exe`
+- `GET /hashes`, 返回 Helper.exe 与 Daemon.exe 的 SHA-256 和 RSA 签名
+- `GET /Helper.exe`, 返回 AES-GCM 加密后的文件
+- `GET /Daemon.exe`, 返回 AES-GCM 加密后的文件
 
-每个请求都要带内置请求头.
+每个请求都要带内置请求头. Lancher 用内置 AES 密钥解密, 再用内置 RSA 公钥校验签名. 校验失败就删除下载文件, 停止更新并提示.

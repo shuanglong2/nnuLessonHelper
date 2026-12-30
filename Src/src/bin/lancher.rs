@@ -17,6 +17,8 @@ const UPDATE_PORT: u16 = 17892;
 const UPDATE_HEADER: &str = "X-Token";
 const UPDATE_TOKEN: &str = "97df3b21e36484ab27107443dba0a2905a027ace28ee9d94";
 
+include!("update_keys.rs");
+
 static LANCHER_MUTEX: OnceLock<isize> = OnceLock::new();
 
 #[derive(Deserialize)]
@@ -24,6 +26,8 @@ struct HashResponse {
     ok: bool,
     helper: Option<String>,
     daemon: Option<String>,
+    helper_sig: Option<String>,
+    daemon_sig: Option<String>,
     error: Option<String>,
 }
 
@@ -74,17 +78,23 @@ fn update_and_start(mut report: impl FnMut(u32, &str)) -> Result<(), String> {
     let hashes = fetch_hashes(&client)?;
     report(22, "正在核对本地文件");
 
-    let helper_ok = file_matches(&helper, &hashes.helper);
-    let daemon_ok = file_matches(&daemon, &hashes.daemon);
+    let helper_ok = file_trusted(&helper, &hashes.helper, &hashes.helper_sig)?;
+    let daemon_ok = file_trusted(&daemon, &hashes.daemon, &hashes.daemon_sig)?;
 
     if !helper_ok {
         report(30, "正在更新 Helper.exe");
         terminate_image("Helper.exe");
         wait_image_gone("Helper.exe", Duration::from_secs(8))?;
-        download_file(&client, "Helper.exe", &helper, 30, 58, &mut report)?;
-        if !file_matches(&helper, &hashes.helper) {
-            return Err("Helper.exe 下载后校验失败".to_string());
-        }
+        download_file(
+            &client,
+            "Helper.exe",
+            &helper,
+            &hashes.helper,
+            &hashes.helper_sig,
+            30,
+            58,
+            &mut report,
+        )?;
     }
 
     if !daemon_ok {
@@ -93,11 +103,23 @@ fn update_and_start(mut report: impl FnMut(u32, &str)) -> Result<(), String> {
         terminate_image("Helper.exe");
         wait_image_gone("Daemon.exe", Duration::from_secs(8))?;
         wait_image_gone("Helper.exe", Duration::from_secs(8))?;
-        download_file(&client, "Daemon.exe", &daemon, 62, 88, &mut report)?;
-        if !file_matches(&daemon, &hashes.daemon) {
-            return Err("Daemon.exe 下载后校验失败".to_string());
-        }
+        download_file(
+            &client,
+            "Daemon.exe",
+            &daemon,
+            &hashes.daemon,
+            &hashes.daemon_sig,
+            62,
+            88,
+            &mut report,
+        )?;
         clear_runtime_files(&dir)?;
+    }
+
+    if !file_trusted(&helper, &hashes.helper, &hashes.helper_sig)?
+        || !file_trusted(&daemon, &hashes.daemon, &hashes.daemon_sig)?
+    {
+        return Err("更新文件签名校验失败, 已停止更新".to_string());
     }
 
     report(94, "正在启动 Helper.exe");
@@ -114,6 +136,8 @@ fn update_and_start(mut report: impl FnMut(u32, &str)) -> Result<(), String> {
 struct RemoteHashes {
     helper: String,
     daemon: String,
+    helper_sig: String,
+    daemon_sig: String,
 }
 
 fn fetch_hashes(client: &Client) -> Result<RemoteHashes, String> {
@@ -139,9 +163,19 @@ fn fetch_hashes(client: &Client) -> Result<RemoteHashes, String> {
         .daemon
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "更新服务没有返回 Daemon.exe 校验".to_string())?;
+    let helper_sig = body
+        .helper_sig
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "更新服务没有返回 Helper.exe 签名".to_string())?;
+    let daemon_sig = body
+        .daemon_sig
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "更新服务没有返回 Daemon.exe 签名".to_string())?;
     Ok(RemoteHashes {
         helper: helper.to_ascii_lowercase(),
         daemon: daemon.to_ascii_lowercase(),
+        helper_sig: helper_sig.to_ascii_lowercase(),
+        daemon_sig: daemon_sig.to_ascii_lowercase(),
     })
 }
 
@@ -149,6 +183,8 @@ fn download_file(
     client: &Client,
     name: &str,
     dest: &Path,
+    expect_hash: &str,
+    expect_sig: &str,
     start: u32,
     end: u32,
     report: &mut impl FnMut(u32, &str),
@@ -163,7 +199,7 @@ fn download_file(
     }
     let total = response.content_length().unwrap_or(0);
     let tmp = dest.with_extension("exe.tmp");
-    let mut file = File::create(&tmp).map_err(|err| format!("写入 {name} 失败: {err}"))?;
+    let mut blob = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     let mut done = 0u64;
     loop {
@@ -173,8 +209,7 @@ fn download_file(
         if read == 0 {
             break;
         }
-        file.write_all(&buf[..read])
-            .map_err(|err| format!("写入 {name} 失败: {err}"))?;
+        blob.extend_from_slice(&buf[..read]);
         done += read as u64;
         if total > 0 {
             let span = end.saturating_sub(start);
@@ -182,9 +217,24 @@ fn download_file(
             report(value, &format!("正在下载 {name}"));
         }
     }
-    file.flush()
-        .map_err(|err| format!("写入 {name} 失败: {err}"))?;
-    drop(file);
+    let plain = match decrypt_update(&blob) {
+        Ok(plain) => plain,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = fs::write(&tmp, &plain) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入 {name} 失败: {err}"));
+    }
+    match file_trusted(&tmp, expect_hash, expect_sig) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{name} 签名校验失败, 已删除下载并停止更新"));
+        }
+    }
     replace_file(&tmp, dest).map_err(|err| format!("覆盖 {name} 失败: {err}"))?;
     Ok(())
 }
@@ -196,11 +246,38 @@ fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(tmp, dest).map_err(|err| err.to_string())
 }
 
-fn file_matches(path: &Path, expect: &str) -> bool {
-    file_sha256(path).is_ok_and(|hash| hash == expect)
+fn file_trusted(path: &Path, expect_hash: &str, expect_sig: &str) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let digest = file_sha256_digest(path)?;
+    let hash = hex_encode(&digest);
+    if hash != expect_hash {
+        return Ok(false);
+    }
+    let signature = decode_hex(expect_sig)?;
+    if signature.len() != 256 {
+        return Err(format!(
+            "{} 签名校验失败, 已停止更新",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("文件")
+        ));
+    }
+    if verify_update_signature(&digest, &signature)? {
+        Ok(true)
+    } else {
+        let _ = fs::remove_file(path);
+        Err(format!(
+            "{} 签名校验失败, 已停止更新",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("文件")
+        ))
+    }
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
+fn file_sha256_digest(path: &Path) -> Result<[u8; 32], String> {
     let mut file = File::open(path).map_err(|err| err.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -211,7 +288,65 @@ fn file_sha256(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher.finish())
+    hasher.finish_digest()
+}
+
+fn decrypt_update(blob: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        update_crypto::decrypt_aes_gcm(blob)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = blob;
+        Err("当前系统不支持更新解密".to_string())
+    }
+}
+
+fn verify_update_signature(digest: &[u8; 32], signature: &[u8]) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        update_crypto::verify_rsa_pss(digest, signature)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (digest, signature);
+        Err("当前系统不支持更新签名校验".to_string())
+    }
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for byte in data {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) {
+        return Err("签名格式无效".to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_value(pair[0])?;
+        let lo = hex_value(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("签名格式无效".to_string()),
+    }
 }
 
 fn clear_runtime_files(dir: &Path) -> Result<(), String> {
@@ -344,7 +479,7 @@ impl Sha256 {
         }
     }
 
-    fn finish(mut self) -> String {
+    fn finish_digest(mut self) -> Result<[u8; 32], String> {
         let bit_len = self.length.saturating_mul(8);
         self.buffer[self.filled] = 0x80;
         self.filled += 1;
@@ -356,11 +491,11 @@ impl Sha256 {
         self.buffer[self.filled..56].fill(0);
         self.buffer[56..].copy_from_slice(&bit_len.to_be_bytes());
         compress(&mut self.state, &self.buffer);
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{word:08x}"));
+        let mut out = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
-        out
+        Ok(out)
     }
 }
 
@@ -427,6 +562,248 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(windows)]
+mod update_crypto {
+    use super::{UPDATE_AES_KEY, UPDATE_RSA_EXPONENT, UPDATE_RSA_MODULUS};
+
+    const BCRYPT_PAD_PSS: u32 = 0x0000_0008;
+    const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x3141_5352;
+
+    #[repr(C)]
+    struct BcryptPssPaddingInfo {
+        alg_id: *const u16,
+        salt_len: u32,
+    }
+
+    #[repr(C)]
+    struct BcryptAuthInfo {
+        size: u32,
+        version: u32,
+        nonce: *mut u8,
+        nonce_len: u32,
+        auth_data: *mut u8,
+        auth_data_len: u32,
+        tag: *mut u8,
+        tag_len: u32,
+        mac_context: *mut u8,
+        mac_context_len: u32,
+        aad_len: u32,
+        data_len: u64,
+        flags: u32,
+    }
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            algorithm: *mut *mut core::ffi::c_void,
+            alg_id: *const u16,
+            implementation: *const u16,
+            flags: u32,
+        ) -> i32;
+        fn BCryptCloseAlgorithmProvider(algorithm: *mut core::ffi::c_void, flags: u32) -> i32;
+        fn BCryptSetProperty(
+            object: *mut core::ffi::c_void,
+            property: *const u16,
+            input: *const u8,
+            input_len: u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptGenerateSymmetricKey(
+            algorithm: *mut core::ffi::c_void,
+            key: *mut *mut core::ffi::c_void,
+            key_object: *mut u8,
+            key_object_len: u32,
+            secret: *const u8,
+            secret_len: u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptDestroyKey(key: *mut core::ffi::c_void) -> i32;
+        fn BCryptDecrypt(
+            key: *mut core::ffi::c_void,
+            input: *const u8,
+            input_len: u32,
+            padding: *const core::ffi::c_void,
+            iv: *mut u8,
+            iv_len: u32,
+            output: *mut u8,
+            output_len: u32,
+            result: *mut u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptImportKeyPair(
+            algorithm: *mut core::ffi::c_void,
+            import_key: *mut core::ffi::c_void,
+            blob_type: *const u16,
+            key: *mut *mut core::ffi::c_void,
+            input: *const u8,
+            input_len: u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptVerifySignature(
+            key: *mut core::ffi::c_void,
+            padding: *const core::ffi::c_void,
+            hash: *const u8,
+            hash_len: u32,
+            signature: *const u8,
+            signature_len: u32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    pub fn decrypt_aes_gcm(blob: &[u8]) -> Result<Vec<u8>, String> {
+        if blob.len() < 28 {
+            return Err("更新文件解密失败, 已停止更新".to_string());
+        }
+        let nonce_len = 12usize;
+        let tag_len = 16usize;
+        let cipher_len = blob.len() - nonce_len - tag_len;
+        let mut nonce = blob[..nonce_len].to_vec();
+        let cipher = &blob[nonce_len..nonce_len + cipher_len];
+        let mut tag = blob[nonce_len + cipher_len..].to_vec();
+        let mut plain = vec![0u8; cipher_len];
+        unsafe {
+            let mut algorithm = std::ptr::null_mut();
+            check(
+                BCryptOpenAlgorithmProvider(
+                    &mut algorithm,
+                    wide("AES").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                ),
+                "更新文件解密失败, 已停止更新",
+            )?;
+            let mode = wide("ChainingModeGCM");
+            let status = BCryptSetProperty(
+                algorithm,
+                wide("ChainingMode").as_ptr(),
+                mode.as_ptr() as *const u8,
+                (mode.len() * 2) as u32,
+                0,
+            );
+            if status < 0 {
+                BCryptCloseAlgorithmProvider(algorithm, 0);
+                return Err("更新文件解密失败, 已停止更新".to_string());
+            }
+            let mut key = std::ptr::null_mut();
+            let status = BCryptGenerateSymmetricKey(
+                algorithm,
+                &mut key,
+                std::ptr::null_mut(),
+                0,
+                UPDATE_AES_KEY.as_ptr(),
+                UPDATE_AES_KEY.len() as u32,
+                0,
+            );
+            if status < 0 {
+                BCryptCloseAlgorithmProvider(algorithm, 0);
+                return Err("更新文件解密失败, 已停止更新".to_string());
+            }
+            let mut info = BcryptAuthInfo {
+                size: std::mem::size_of::<BcryptAuthInfo>() as u32,
+                version: 1,
+                nonce: nonce.as_mut_ptr(),
+                nonce_len: nonce_len as u32,
+                auth_data: std::ptr::null_mut(),
+                auth_data_len: 0,
+                tag: tag.as_mut_ptr(),
+                tag_len: tag_len as u32,
+                mac_context: std::ptr::null_mut(),
+                mac_context_len: 0,
+                aad_len: 0,
+                data_len: 0,
+                flags: 0,
+            };
+            let mut written = 0u32;
+            let status = BCryptDecrypt(
+                key,
+                cipher.as_ptr(),
+                cipher_len as u32,
+                &mut info as *mut BcryptAuthInfo as *const core::ffi::c_void,
+                std::ptr::null_mut(),
+                0,
+                plain.as_mut_ptr(),
+                plain.len() as u32,
+                &mut written,
+                0,
+            );
+            BCryptDestroyKey(key);
+            BCryptCloseAlgorithmProvider(algorithm, 0);
+            if status < 0 || written as usize != cipher_len {
+                return Err("更新文件解密失败, 已停止更新".to_string());
+            }
+        }
+        Ok(plain)
+    }
+
+    pub fn verify_rsa_pss(digest: &[u8; 32], signature: &[u8]) -> Result<bool, String> {
+        let mut blob =
+            Vec::with_capacity(24 + UPDATE_RSA_EXPONENT.len() + UPDATE_RSA_MODULUS.len());
+        blob.extend_from_slice(&BCRYPT_RSAPUBLIC_MAGIC.to_le_bytes());
+        blob.extend_from_slice(&2048u32.to_le_bytes());
+        blob.extend_from_slice(&(UPDATE_RSA_EXPONENT.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&(UPDATE_RSA_MODULUS.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&UPDATE_RSA_EXPONENT);
+        blob.extend_from_slice(&UPDATE_RSA_MODULUS);
+        unsafe {
+            let mut algorithm = std::ptr::null_mut();
+            check(
+                BCryptOpenAlgorithmProvider(
+                    &mut algorithm,
+                    wide("RSA").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                ),
+                "更新文件签名校验失败, 已停止更新",
+            )?;
+            let mut key = std::ptr::null_mut();
+            let status = BCryptImportKeyPair(
+                algorithm,
+                std::ptr::null_mut(),
+                wide("RSAPUBLICBLOB").as_ptr(),
+                &mut key,
+                blob.as_ptr(),
+                blob.len() as u32,
+                0,
+            );
+            if status < 0 {
+                BCryptCloseAlgorithmProvider(algorithm, 0);
+                return Err("更新文件签名校验失败, 已停止更新".to_string());
+            }
+            let sha = wide("SHA256");
+            let padding = BcryptPssPaddingInfo {
+                alg_id: sha.as_ptr(),
+                salt_len: 32,
+            };
+            let status = BCryptVerifySignature(
+                key,
+                &padding as *const BcryptPssPaddingInfo as *const core::ffi::c_void,
+                digest.as_ptr(),
+                digest.len() as u32,
+                signature.as_ptr(),
+                signature.len() as u32,
+                BCRYPT_PAD_PSS,
+            );
+            BCryptDestroyKey(key);
+            BCryptCloseAlgorithmProvider(algorithm, 0);
+            Ok(status >= 0)
+        }
+    }
+
+    fn check(status: i32, message: &str) -> Result<(), String> {
+        if status < 0 {
+            Err(message.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
 }
 
 #[cfg(windows)]
