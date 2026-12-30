@@ -136,7 +136,11 @@ pub fn choose(
             ),
         };
         match result {
-            Ok(message) => Ok(message),
+            Ok(message) => match school.holds_class(student, token, teaching_class_id) {
+                Ok(true) => Ok(message),
+                Ok(false) => Err("选课结果未确认, 请核对该班是否已选".to_string()),
+                Err(err) => Err(err),
+            },
             Err(err) if api::already_held(&err) => {
                 if school
                     .holds_class(student, token, teaching_class_id)
@@ -175,8 +179,18 @@ pub fn drop_course(
             return Ok(phase.drop_ok().to_string());
         }
         match school.delete_volunteer(student, token, teaching_class_id, phase.drop_ok()) {
-            Ok(message) => Ok(message),
-            Err(err) if api::already_dropped(&err) => Ok(phase.drop_ok().to_string()),
+            Ok(message) => match school.holds_class(student, token, teaching_class_id) {
+                Ok(false) => Ok(message),
+                Ok(true) => Err("退课结果未确认, 请核对该班是否已退".to_string()),
+                Err(err) => Err(err),
+            },
+            Err(err) if api::already_dropped(&err) => {
+                match school.holds_class(student, token, teaching_class_id) {
+                    Ok(false) => Ok(phase.drop_ok().to_string()),
+                    Ok(true) => Err("退课结果未确认, 请核对该班是否已退".to_string()),
+                    Err(err) => Err(err),
+                }
+            }
             Err(_)
                 if school
                     .holds_class(student, token, teaching_class_id)

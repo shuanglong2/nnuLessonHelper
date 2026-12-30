@@ -36,6 +36,7 @@ pub fn handle(request: DaemonRequest) -> DaemonResponse {
         },
         DaemonRequest::Logout => {
             logout_live();
+            rush::freeze_until_login("等待登录: 请登录");
             DaemonResponse::ok()
         }
         DaemonRequest::Snapshot => match current_snapshot() {
@@ -128,9 +129,13 @@ pub fn handle(request: DaemonRequest) -> DaemonResponse {
                 JobKind::Rush => rush::enqueue(plan, open_at),
                 JobKind::Watch => watch::enqueue(plan, watch.unwrap_or_default(), open_at),
             };
-            let mut response = DaemonResponse::ok();
-            response.job = Some(job);
-            response
+            if store::get_job(&job.id).is_none() {
+                DaemonResponse::err("任务写入失败")
+            } else {
+                let mut response = DaemonResponse::ok();
+                response.job = Some(job);
+                response
+            }
         }
         DaemonRequest::StartJob { id } => done(store::start_job(&id)),
         DaemonRequest::PauseJob { id } => done(store::pause_job(&id)),

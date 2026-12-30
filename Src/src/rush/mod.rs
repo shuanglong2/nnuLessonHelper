@@ -81,7 +81,9 @@ pub fn enqueue_job(
         dropped: Vec::new(),
         used_fallback: false,
     };
-    store::insert_job(&job);
+    if !store::insert_job(&job) {
+        crate::log::write(&format!("任务写入失败 {} {}", job.id, job.name));
+    }
     job
 }
 
@@ -179,12 +181,14 @@ fn tick(
             } else {
                 job.plan.error.clone()
             };
-            store::put_job(&job);
+            store::put_job_if_pending(&job);
             continue;
         }
         if kernel::needs_kind_bind(&job.plan) {
             match kernel::bind_plan_kinds(&mut job.plan) {
-                Ok(()) => store::put_job(&job),
+                Ok(()) => {
+                    store::put_job_if_pending(&job);
+                }
                 Err(err) => {
                     mark_waiting(&mut job, &err);
                     continue;
@@ -303,7 +307,7 @@ fn tick_blind(
     {
         job.status = JobStatus::Failed;
         job.message = "盲抢任务缺少博雅小类".to_string();
-        store::put_job(job);
+        store::put_job_if_pending(job);
         return false;
     }
     spawn_blind_job(job.clone(), school.clone(), session.clone(), interval);
@@ -607,9 +611,7 @@ fn refresh_live(live: &mut Option<(School, Session)>) -> Result<(), String> {
         *live = Some(pair);
         return Ok(());
     }
-    if live.is_some() {
-        return Ok(());
-    }
+    *live = None;
     Err("请登录".to_string())
 }
 
@@ -654,8 +656,12 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
         let remain = ((open_ms - now_ms) / 1000).max(0);
         job.status = JobStatus::Waiting;
         job.message = format!("开放前 1 分钟已停止保活, 准备抢课, 还剩 {remain} 秒");
-        store::put_job(&job);
+        store::put_job_if_pending(&job);
     }
+}
+
+pub fn freeze_until_login(message: &str) {
+    freeze_jobs(message);
 }
 
 fn freeze_jobs(message: &str) {
@@ -663,7 +669,7 @@ fn freeze_jobs(message: &str) {
         if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) && job.message != message {
             job.status = JobStatus::Waiting;
             job.message = message.to_string();
-            store::put_job(&job);
+            store::put_job_if_pending(&job);
         }
     }
 }
@@ -707,8 +713,7 @@ fn mark_waiting(job: &mut Job, message: &str) -> bool {
     }
     job.status = JobStatus::Waiting;
     job.message = message.to_string();
-    store::put_job(job);
-    true
+    store::put_job_if_pending(job)
 }
 
 fn recover_interrupted() {
@@ -1040,7 +1045,7 @@ fn spawn_blind_job(job: Job, school: School, session: Session, interval_ms: u128
     mark_running(&job.id);
     thread::spawn(move || {
         crate::log::write(&format!("开始盲抢扫描 {} {}", job.id, job.name));
-        let (mut school, mut session) = backend::live_pair().unwrap_or((school, session));
+        let (school, mut session) = backend::live_pair().unwrap_or((school, session));
         if let Err(err) = school.refresh_student(&mut session) {
             finish_blind_error(&job.id, &err, interval_ms);
             clear_running(&job.id);
@@ -1115,7 +1120,7 @@ fn finish_blind_ok(id: &str, message: &str) {
     }
     job.status = JobStatus::Succeeded;
     job.message = message.to_string();
-    store::put_job(&job);
+    store::put_job_if_active(&job);
 }
 
 fn finish_blind_fail(id: &str, message: &str) {
@@ -1130,7 +1135,7 @@ fn finish_blind_fail(id: &str, message: &str) {
     }
     job.status = JobStatus::Failed;
     job.message = message.to_string();
-    store::put_job(&job);
+    store::put_job_if_active(&job);
 }
 
 fn finish_blind_wait(id: &str, message: &str) {
@@ -1145,7 +1150,7 @@ fn finish_blind_wait(id: &str, message: &str) {
     }
     job.status = JobStatus::Waiting;
     job.message = message.to_string();
-    store::put_job(&job);
+    store::put_job_if_active(&job);
 }
 
 fn finish_blind_error(id: &str, err: &str, interval_ms: u128) {
@@ -1168,7 +1173,7 @@ fn append_blind_log(id: &str, line: &str) {
         return;
     }
     job.log.push(line.to_string());
-    store::put_job(&job);
+    store::put_job_if_active(&job);
 }
 
 fn now_millis() -> u128 {

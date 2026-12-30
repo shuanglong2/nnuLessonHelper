@@ -366,10 +366,16 @@ pub fn get_job(id: &str) -> Option<Job> {
 }
 
 pub fn insert_job(job: &Job) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
     write_job(job, true)
 }
 
 pub fn put_job(job: &Job) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
     write_job(job, false)
 }
 
@@ -465,7 +471,7 @@ pub fn pause_job(id: &str) -> bool {
     }
     job.status = JobStatus::Paused;
     job.message = "已暂停".to_string();
-    put_job(&job)
+    write_job(&job, false)
 }
 
 pub fn start_job(id: &str) -> bool {
@@ -480,7 +486,7 @@ pub fn start_job(id: &str) -> bool {
     }
     job.status = JobStatus::Queued;
     job.message = "已启动, 等待后台执行".to_string();
-    put_job(&job)
+    write_job(&job, false)
 }
 
 pub fn delete_job(id: &str) -> bool {
@@ -519,7 +525,33 @@ pub fn put_job_if_status(job: &Job, status: JobStatus) -> bool {
     if current.status != status {
         return false;
     }
-    put_job(job)
+    write_job(job, false)
+}
+
+pub fn put_job_if_pending(job: &Job) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
+    let Some(current) = get_job(&job.id) else {
+        return false;
+    };
+    if !matches!(current.status, JobStatus::Queued | JobStatus::Waiting) {
+        return false;
+    }
+    write_job(job, false)
+}
+
+pub fn put_job_if_active(job: &Job) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
+    let Some(current) = get_job(&job.id) else {
+        return false;
+    };
+    if !current.status.active() {
+        return false;
+    }
+    write_job(job, false)
 }
 
 pub fn claim_job(id: &str, status: JobStatus, message: &str) -> Option<Job> {
@@ -532,7 +564,7 @@ pub fn claim_job(id: &str, status: JobStatus, message: &str) -> Option<Job> {
     }
     job.status = status;
     job.message = message.to_string();
-    if put_job(&job) { Some(job) } else { None }
+    if write_job(&job, false) { Some(job) } else { None }
 }
 
 pub fn kind_for_course(course_number: &str) -> Option<CourseKind> {

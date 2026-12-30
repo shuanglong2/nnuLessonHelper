@@ -729,10 +729,6 @@ impl AppView {
         if !unarranged.is_empty() {
             self.unarranged = unarranged;
         }
-        if self.timetable_loading {
-            cx.notify();
-            return;
-        }
         self.timetable_loading = true;
         self.timetable_gen = self.timetable_gen.wrapping_add(1);
         let load_gen = self.timetable_gen;
@@ -1060,6 +1056,17 @@ impl AppView {
             .unwrap_or(12)
             .max(12);
         let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+        let max_week = self
+            .timetable
+            .iter()
+            .chain(self.unarranged.iter())
+            .map(|slot| {
+                let bits = slot.week.trim().chars().count() as u32;
+                if bits == 0 { 18 } else { bits }
+            })
+            .max()
+            .unwrap_or(18)
+            .max(18);
         let mut weeks = div().flex().flex_wrap().gap_2().child(self.time_chip(
             "table-week-all",
             "全部周",
@@ -1071,7 +1078,7 @@ impl AppView {
                 cx.notify();
             },
         ));
-        for week in 1..=18 {
+        for week in 1..=max_week {
             weeks = weeks.child(self.time_chip(
                 SharedString::from(format!("table-week-{week}")),
                 format!("{week}周"),
@@ -1109,28 +1116,37 @@ impl AppView {
                 .child(div().h(px(28.)).text_color(rgb(TEXT)).child(*day));
             let mut section = 1;
             while section <= max_section {
-                if let Some((slot_index, slot)) = self.slot_at(day_no, section) {
-                    let span =
-                        (slot.end_section.max(slot.begin_section) - slot.begin_section + 1).max(1);
+                let hits = self.slots_at(day_no, section);
+                if let Some((slot_index, _)) = hits.first().copied() {
+                    let span = hits
+                        .iter()
+                        .map(|(_, item)| {
+                            (item.end_section.max(item.begin_section) - item.begin_section + 1)
+                                .max(1)
+                        })
+                        .max()
+                        .unwrap_or(1);
                     let color = slot_color(slot_index);
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("slot-{slot_index}")))
-                            .h(px(54. * span as f32 + 4. * (span.saturating_sub(1)) as f32))
-                            .p_1()
-                            .rounded_md()
-                            .bg(rgb(LINE))
-                            .border_l_2()
-                            .border_color(rgb(color))
-                            .cursor_pointer()
-                            .overflow_hidden()
-                            .child(div().text_color(rgb(TEXT)).child(slot.course_name.clone()))
-                            .child(div().text_color(rgb(HINT)).child(empty_dash(&slot.place)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_slot = Some(slot_index);
-                                cx.notify();
-                            })),
-                    );
+                    let mut cell = div()
+                        .id(SharedString::from(format!("slot-{slot_index}")))
+                        .h(px(54. * span as f32 + 4. * (span.saturating_sub(1)) as f32))
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(LINE))
+                        .border_l_2()
+                        .border_color(rgb(color))
+                        .cursor_pointer()
+                        .overflow_hidden()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_slot = Some(slot_index);
+                            cx.notify();
+                        }));
+                    for (_, item) in &hits {
+                        cell = cell
+                            .child(div().text_color(rgb(TEXT)).child(item.course_name.clone()))
+                            .child(div().text_color(rgb(HINT)).child(empty_dash(&item.place)));
+                    }
+                    col = col.child(cell);
                     section += span;
                 } else {
                     col = col.child(div().h(px(54.)).rounded_md().bg(rgb(0x21222c)));
@@ -1162,6 +1178,11 @@ impl AppView {
             && let Some(slot) = self.timetable.get(index)
         {
             page = page.child(slot_detail(slot));
+            for (other_index, other) in self.slots_at(slot.day, slot.begin_section) {
+                if other_index != index {
+                    page = page.child(slot_detail(other));
+                }
+            }
         }
         if !self.unarranged.is_empty() {
             page = page.child(div().text_color(rgb(HINT)).child("未安排时间课程"));
@@ -1174,12 +1195,16 @@ impl AppView {
         page.child(div().text_color(rgb(HINT)).child(self.status.clone()))
     }
 
-    fn slot_at(&self, day: u32, section: u32) -> Option<(usize, &TimetableSlot)> {
-        self.timetable.iter().enumerate().find(|(_, slot)| {
-            slot.day == day
-                && slot.begin_section == section
-                && slot_has_week(slot, self.timetable_week)
-        })
+    fn slots_at(&self, day: u32, section: u32) -> Vec<(usize, &TimetableSlot)> {
+        self.timetable
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                slot.day == day
+                    && slot.begin_section == section
+                    && slot_has_week(slot, self.timetable_week)
+            })
+            .collect()
     }
 
     fn time_chip(
@@ -1207,7 +1232,7 @@ impl AppView {
     }
 
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = div()
+        let page = div()
             .id("settings-page")
             .flex()
             .flex_col()
