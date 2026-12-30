@@ -167,7 +167,7 @@ pub fn execute_rush_quick(
     if !adds.is_empty() {
         log.push(format!("选课并行提交: {}", adds.join(", ")));
     }
-    if (!adds.is_empty() && adds_done) || (adds.is_empty() && drops_done) {
+    if (adds.is_empty() || adds_done) && (drops.is_empty() || drops_done) {
         return ExecReport {
             ok: true,
             message: format!("{} 执行完成", plan.name),
@@ -257,6 +257,7 @@ impl Pace {
 }
 
 pub fn bind_plan_kinds(plan: &mut Plan) -> Result<(), String> {
+    resolve_plan_kinds(plan);
     let add_ids: Vec<String> = plan
         .steps
         .iter()
@@ -282,6 +283,23 @@ pub fn bind_plan_kinds(plan: &mut Plan) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_plan_kinds(plan: &mut Plan) {
+    for node in &mut plan.topology.nodes {
+        if node.kind_resolved && node.kind.can_add() {
+            continue;
+        }
+        let number = if node.course_number.trim().is_empty() {
+            node.group.trim()
+        } else {
+            node.course_number.trim()
+        };
+        if let Some(kind) = crate::store::kind_for_course(number) {
+            node.kind = kind;
+            node.kind_resolved = kind.can_add();
+        }
+    }
+}
+
 pub fn needs_kind_bind(plan: &Plan) -> bool {
     plan.steps.iter().any(|step| {
         step.op == StepOp::Add
@@ -295,6 +313,9 @@ pub fn needs_kind_bind(plan: &Plan) -> bool {
 }
 
 fn execute_with(school: &School, session: &Session, plan: &Plan, pace: Pace) -> ExecReport {
+    let mut owned = plan.clone();
+    resolve_plan_kinds(&mut owned);
+    let plan = &owned;
     let mut log = Vec::new();
     if !plan.success {
         return ExecReport {
@@ -795,7 +816,17 @@ fn add_class(
         .find(|node| node.teaching_class_id == teaching_class_id);
     let kind = match node {
         Some(node) if node.kind_resolved && node.kind.can_add() => node.kind,
-        _ => return Err(format!("{teaching_class_id} 缺少课程类型, 请粘贴或填写")),
+        Some(node) => {
+            let number = if node.course_number.trim().is_empty() {
+                node.group.trim()
+            } else {
+                node.course_number.trim()
+            };
+            crate::store::kind_for_course(number)
+                .filter(|kind| kind.can_add())
+                .ok_or_else(|| format!("{teaching_class_id} 缺少课程类型, 请粘贴或填写"))?
+        }
+        None => return Err(format!("{teaching_class_id} 缺少课程类型, 请粘贴或填写")),
     };
     let preset_test = match node {
         Some(node) if node.has_test && !node.test_teaching_class_id.is_empty() => {
@@ -890,7 +921,12 @@ fn add_class(
         );
         match result {
             Ok(_) => return Ok(()),
-            Err(err) if api::already_held(&err) => return Ok(()),
+            Err(err) if api::already_held(&err) => {
+                if holds_now(school, session, teaching_class_id, pace) {
+                    return Ok(());
+                }
+                return Err("已选同课其他教学班, 请先退旧班".to_string());
+            }
             Err(err) => {
                 if holds_now(school, session, teaching_class_id, pace) {
                     return Ok(());
@@ -1238,7 +1274,12 @@ fn watch_add(
             test_id.as_deref(),
         ) {
             Ok(()) => {}
-            Err(err) if api::already_held(&err) => return Ok(()),
+            Err(err) if api::already_held(&err) => {
+                if holds_now(&school, &session, teaching_class_id, pace) {
+                    return Ok(());
+                }
+                return Err("已选同课其他教学班, 请先退旧班".to_string());
+            }
             Err(err) if api::session_expired(&err) => return Err(err),
             Err(err) if api::fatal(&err) => {
                 if holds_now(&school, &session, teaching_class_id, pace) {

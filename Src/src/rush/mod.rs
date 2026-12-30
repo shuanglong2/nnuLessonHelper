@@ -81,7 +81,7 @@ pub fn enqueue_job(
         dropped: Vec::new(),
         used_fallback: false,
     };
-    store::put_job(&job);
+    store::insert_job(&job);
     job
 }
 
@@ -239,21 +239,19 @@ fn tick(
             continue;
         }
 
-        let Some(fresh) = store::get_job(&job.id) else {
+        let message = if job.kind == JobKind::Rush {
+            "按选课系统时间开始抢课"
+        } else {
+            "目标已空闲, 开始执行"
+        };
+        let Some(mut claimed) = store::claim_job(&job.id, JobStatus::Running, message) else {
             continue;
         };
-        if !matches!(fresh.status, JobStatus::Queued | JobStatus::Waiting) {
+        job = claimed;
+        mark_ops_running(&mut job);
+        if !store::put_job_if_status(&job, JobStatus::Running) {
             continue;
         }
-        job = fresh;
-        job.status = JobStatus::Running;
-        job.message = if job.kind == JobKind::Rush {
-            "按选课系统时间开始抢课".to_string()
-        } else {
-            "目标已空闲, 开始执行".to_string()
-        };
-        mark_ops_running(&mut job);
-        store::put_job(&job);
         if job.kind == JobKind::Rush {
             spawn_rush_job(
                 job,
@@ -338,11 +336,8 @@ pub fn run_loop(once: bool) {
         }
         if !health::online() {
             freeze_jobs("服务器离线, 已冻结");
-            if live.is_some() {
-                backend::clear_live();
-                live = None;
-                clock.ready = false;
-            }
+            live = None;
+            clock.ready = false;
             was_online = false;
             if once {
                 break;
@@ -542,7 +537,7 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
     }
     if paths::exe_running(&exe) {
         report(26.0, "正在等待已有 Daemon");
-        for _ in 0..40 {
+        for _ in 0..400 {
             if EXITING.load(Ordering::SeqCst) {
                 return Err("Helper 正在退出".to_string());
             }
@@ -665,7 +660,7 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
 
 fn freeze_jobs(message: &str) {
     for mut job in store::list_jobs() {
-        if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) {
+        if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) && job.message != message
             job.status = JobStatus::Waiting;
             job.message = message.to_string();
             store::put_job(&job);
@@ -948,6 +943,7 @@ fn watch_retry(message: &str) -> bool {
             "尚未开放",
             "当前轮次不可选",
             "不可选",
+            "不在可选教学班",
             "读取当前课表失败",
             "读取已选",
             "请核对已选",
@@ -1067,20 +1063,15 @@ fn spawn_blind_job(job: Job, school: School, session: Session, interval_ms: u128
                 finish_blind_wait(&job.id, &watch_wait_message(&message, interval_ms));
             }
             Ok(watch::BlindScan::Grab(target)) => {
-                let Some(mut fresh) = store::get_job(&job.id) else {
-                    clear_running(&job.id);
-                    return;
-                };
-                if !matches!(fresh.status, JobStatus::Queued | JobStatus::Waiting) {
-                    clear_running(&job.id);
-                    return;
-                }
-                fresh.status = JobStatus::Running;
-                fresh.message = format!(
+                let message = format!(
                     "发现空闲课 {} {}, 正在选课",
                     target.course_number, target.course_name
                 );
-                store::put_job(&fresh);
+                if store::claim_job(&job.id, JobStatus::Running, &message).is_none() {
+                    clear_running(&job.id);
+                    return;
+                }
+                let (school, session) = backend::live_pair().unwrap_or((school, session));
                 match watch::choose_blind(&school, &session, &target) {
                     Ok(watch::BlindScan::Limit(message)) => {
                         append_blind_log(&job.id, &message);
@@ -1131,6 +1122,12 @@ fn finish_blind_fail(id: &str, message: &str) {
     let Some(mut job) = store::get_job(id) else {
         return;
     };
+    if !matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+    ) {
+        return;
+    }
     job.status = JobStatus::Failed;
     job.message = message.to_string();
     store::put_job(&job);
@@ -1164,6 +1161,12 @@ fn append_blind_log(id: &str, line: &str) {
     let Some(mut job) = store::get_job(id) else {
         return;
     };
+    if !matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Waiting | JobStatus::Running
+    ) {
+        return;
+    }
     job.log.push(line.to_string());
     store::put_job(&job);
 }

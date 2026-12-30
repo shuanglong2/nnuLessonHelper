@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,27 +42,59 @@ impl SavedAuth {
     }
 }
 
+static AUTH_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn path() -> PathBuf {
     paths::auth_path()
 }
 
 pub fn load() -> SavedAuth {
-    let Ok(text) = fs::read_to_string(path()) else {
+    let _guard = AUTH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    load_unlocked()
+}
+
+fn load_unlocked() -> SavedAuth {
+    let path = path();
+    if let Ok(text) = fs::read_to_string(&path)
+        && let Ok(saved) = serde_json::from_str(&text)
+    {
+        return saved;
+    }
+    let bak = path.with_extension("json.bak");
+    let Ok(text) = fs::read_to_string(&bak) else {
         return SavedAuth::default();
     };
     serde_json::from_str(&text).unwrap_or_default()
 }
 
 pub fn save(saved: &SavedAuth) -> Result<(), String> {
+    let _guard = AUTH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    save_unlocked(saved)
+}
+
+fn save_unlocked(saved: &SavedAuth) -> Result<(), String> {
     let path = path();
     let json =
         serde_json::to_string_pretty(saved).map_err(|err| format!("写入登录信息失败: {err}"))?;
     let tmp = path.with_extension("json.tmp");
+    let bak = path.with_extension("json.bak");
     fs::write(&tmp, json).map_err(|err| format!("写入 {} 失败: {err}", tmp.display()))?;
     if path.exists() {
-        fs::remove_file(&path).map_err(|err| format!("更新 {} 失败: {err}", path.display()))?;
+        let _ = fs::remove_file(&bak);
+        fs::rename(&path, &bak).map_err(|err| format!("更新 {} 失败: {err}", path.display()))?;
     }
-    fs::rename(&tmp, &path).map_err(|err| format!("保存 {} 失败: {err}", path.display()))
+    match fs::rename(&tmp, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(err) => {
+            if bak.exists() {
+                let _ = fs::rename(&bak, &path);
+            }
+            Err(format!("保存 {} 失败: {err}", path.display()))
+        }
+    }
 }
 
 pub fn persist_login(
@@ -72,6 +105,7 @@ pub fn persist_login(
     school: &School,
     session: &Session,
 ) -> Result<(), String> {
+    let _guard = AUTH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut saved = SavedAuth {
         remember_password,
         auto_login,
@@ -88,11 +122,12 @@ pub fn persist_login(
         saved.token = session.token.clone();
         saved.cookies = school.cookie_header();
     }
-    save(&saved)
+    save_unlocked(&saved)
 }
 
 pub fn refresh_session(school: &School, session: &Session) -> Result<(), String> {
-    let mut saved = load();
+    let _guard = AUTH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let mut saved = load_unlocked();
     if !saved.auto_login {
         return Ok(());
     }
@@ -100,5 +135,5 @@ pub fn refresh_session(school: &School, session: &Session) -> Result<(), String>
     saved.student_name = session.student.name.clone();
     saved.token = session.token.clone();
     saved.cookies = school.cookie_header();
-    save(&saved)
+    save_unlocked(&saved)
 }

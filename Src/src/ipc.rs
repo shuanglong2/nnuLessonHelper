@@ -178,6 +178,9 @@ pub fn connect_retry(name: &str, tries: u32) -> Result<Stream, String> {
 pub fn write_json<T: Serialize>(stream: &mut Stream, value: &T) -> Result<(), String> {
     let payload = serde_json::to_vec(value).map_err(|err| format!("编码失败: {err}"))?;
     let len = u32::try_from(payload.len()).map_err(|_| "消息过大".to_string())?;
+    if len == 0 || len > MAX_FRAME {
+        return Err("消息过大".to_string());
+    }
     stream
         .write_all(&len.to_le_bytes())
         .and_then(|_| stream.write_all(&payload))

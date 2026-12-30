@@ -151,11 +151,10 @@ pub fn drop_course(teaching_class_id: &str) -> Result<String, String> {
     .ok_or_else(|| "Daemon 没有返回退课结果".to_string())
 }
 
-pub fn list_jobs() -> Vec<Job> {
-    ipc::call_daemon(&DaemonRequest::ListJobs)
-        .ok()
-        .and_then(|response| response.jobs)
-        .unwrap_or_else(store::list_watch_jobs)
+pub fn list_jobs() -> Result<Vec<Job>, String> {
+    ipc::call_daemon(&DaemonRequest::ListJobs)?
+        .jobs
+        .ok_or_else(|| "Daemon 没有返回任务".to_string())
 }
 
 pub fn enqueue(
@@ -173,7 +172,7 @@ pub fn enqueue(
         Ok(response) => response
             .job
             .ok_or_else(|| "Daemon 没有返回任务".to_string()),
-        Err(_) if kind == JobKind::Watch => Ok(watch::enqueue(
+        Err(_) if kind == JobKind::Watch && !crate::rush::daemon_running() => Ok(watch::enqueue(
             plan,
             watch_spec.unwrap_or_default(),
             open_at,

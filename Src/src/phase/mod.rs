@@ -8,7 +8,8 @@ pub enum SelectPhase {
 
 impl SelectPhase {
     pub fn from_type_code(type_code: &str) -> Self {
-        if type_code == "02" {
+        let code = type_code.trim();
+        if code == "02" || code == "2" {
             Self::Direct
         } else {
             Self::Preselect
@@ -136,7 +137,16 @@ pub fn choose(
         };
         match result {
             Ok(message) => Ok(message),
-            Err(err) if api::already_held(&err) => Ok(phase.choose_ok().to_string()),
+            Err(err) if api::already_held(&err) => {
+                if school
+                    .holds_class(student, token, teaching_class_id)
+                    .unwrap_or(false)
+                {
+                    Ok(phase.choose_ok().to_string())
+                } else {
+                    Err("已选同课其他教学班, 请先退旧班".to_string())
+                }
+            }
             Err(_)
                 if school
                     .holds_class(student, token, teaching_class_id)

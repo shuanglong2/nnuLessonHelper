@@ -19,7 +19,7 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 
 Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
-Daemon 启动后先用 `auth.json` 的 cookies 和 token 恢复登录, 失败再用其中的用户名和密码登录. 两步都失败时冻结抢课和监视, Helper 弹出小登录窗口. 顶栏显示姓名、时间、在线或离线, 以及延迟. 进入后默认打开课程推荐. 服务器恢复后立即重新登录并继续监视.
+Daemon 启动后先用 `auth.json` 的 cookies 和 token 恢复登录, 失败再用其中的用户名和密码登录. 两步都失败时冻结抢课和监视, Helper 弹出小登录窗口. 顶栏显示姓名、时间、在线或离线, 以及延迟. 进入后默认打开课表. 服务器恢复后立即重新登录并继续监视.
 
 `Cache.db` 在服务器正常时保存分类、课程名称、课程编号、教学班编号、人数和类型等. 离线时仍可查询课程, 并添加或编辑任务. 抢课任务只放在 Daemon 内存里, 经 IPC 加入, 关闭 Helper 后仍由 Daemon 继续执行. 监视任务写入 `Cache.db`, 再经 IPC 同步给 Daemon.
 
@@ -55,7 +55,7 @@ Src/src/
   log.rs     Daemon 运行日志
   rush/      抢课列队和 Daemon 调度
   watch/     监视空闲后交给 Kernel, 盲抢扫描博雅小类
-  gui/       左树右页界面, 抢课和监视进入列队, 快速、盲抢和求解用独立窗口
+  gui/       左树右页界面, 启动默认课表, 抢课和监视进入列队, 快速、盲抢和求解用独立窗口
   bin/       Helper 与 Daemon 入口
 ```
 

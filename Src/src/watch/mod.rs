@@ -313,7 +313,7 @@ fn is_sishi(course: &Course) -> bool {
 fn label_matches(category: &str, label: &str) -> bool {
     let category = category.trim();
     if category.is_empty() {
-        return true;
+        return false;
     }
     if category.contains(label) || label.contains(category) {
         return true;

@@ -12,6 +12,7 @@ use crate::kernel::{Plan, StepOp, WatchSpec};
 use crate::paths;
 
 static RUSH_JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+static JOB_WRITE: Mutex<()> = Mutex::new(());
 
 pub fn db_path() -> std::path::PathBuf {
     paths::cache_path()
@@ -364,28 +365,55 @@ pub fn get_job(id: &str) -> Option<Job> {
     serde_json::from_str(&payload).ok()
 }
 
-pub fn put_job(job: &Job) {
+pub fn insert_job(job: &Job) -> bool {
+    write_job(job, true)
+}
+
+pub fn put_job(job: &Job) -> bool {
+    write_job(job, false)
+}
+
+fn write_job(job: &Job, insert: bool) -> bool {
+    let mut job = job.clone();
+    if job.log.len() > 80 {
+        let skip = job.log.len() - 80;
+        job.log.drain(0..skip);
+    }
     if job.kind == JobKind::Rush {
-        if let Ok(mut guard) = RUSH_JOBS.lock() {
-            if let Some(existing) = guard.iter_mut().find(|item| item.id == job.id) {
-                *existing = job.clone();
-            } else {
-                guard.push(job.clone());
-            }
+        let Ok(mut guard) = RUSH_JOBS.lock() else {
+            return false;
+        };
+        if let Some(existing) = guard.iter_mut().find(|item| item.id == job.id) {
+            *existing = job;
+            return true;
         }
-        return;
+        if insert {
+            guard.push(job);
+            return true;
+        }
+        return false;
     }
     let Ok(conn) = open() else {
-        return;
+        return false;
     };
-    let Ok(payload) = serde_json::to_string(job) else {
-        return;
+    let Ok(payload) = serde_json::to_string(&job) else {
+        return false;
     };
-    let _ = conn.execute(
-        "INSERT INTO jobs(id, payload, created_at) VALUES(?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-        params![job.id, payload, job.created_at],
-    );
+    if insert {
+        conn.execute(
+            "INSERT INTO jobs(id, payload, created_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            params![job.id, payload, job.created_at],
+        )
+        .is_ok()
+    } else {
+        conn.execute(
+            "UPDATE jobs SET payload = ?2 WHERE id = ?1",
+            params![job.id, payload],
+        )
+        .ok()
+        .is_some_and(|count| count > 0)
+    }
 }
 
 pub fn purge_rush_jobs() {
@@ -426,6 +454,9 @@ pub fn active_job_count() -> usize {
 }
 
 pub fn pause_job(id: &str) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
     let Some(mut job) = get_job(id) else {
         return false;
     };
@@ -434,11 +465,13 @@ pub fn pause_job(id: &str) -> bool {
     }
     job.status = JobStatus::Paused;
     job.message = "已暂停".to_string();
-    put_job(&job);
-    true
+    put_job(&job)
 }
 
 pub fn start_job(id: &str) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
     let Some(mut job) = get_job(id) else {
         return false;
     };
@@ -447,11 +480,13 @@ pub fn start_job(id: &str) -> bool {
     }
     job.status = JobStatus::Queued;
     job.message = "已启动, 等待后台执行".to_string();
-    put_job(&job);
-    true
+    put_job(&job)
 }
 
 pub fn delete_job(id: &str) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
     let Some(job) = get_job(id) else {
         return false;
     };
@@ -472,6 +507,58 @@ pub fn delete_job(id: &str) -> bool {
     conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])
         .ok()
         .is_some_and(|count| count > 0)
+}
+
+pub fn put_job_if_status(job: &Job, status: JobStatus) -> bool {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return false;
+    };
+    let Some(current) = get_job(&job.id) else {
+        return false;
+    };
+    if current.status != status {
+        return false;
+    }
+    put_job(job)
+}
+
+pub fn claim_job(id: &str, status: JobStatus, message: &str) -> Option<Job> {
+    let Ok(_guard) = JOB_WRITE.lock() else {
+        return None;
+    };
+    let mut job = get_job(id)?;
+    if !matches!(job.status, JobStatus::Queued | JobStatus::Waiting) {
+        return None;
+    }
+    job.status = status;
+    job.message = message.to_string();
+    if put_job(&job) {
+        Some(job)
+    } else {
+        None
+    }
+}
+
+pub fn kind_for_course(course_number: &str) -> Option<CourseKind> {
+    let number = course_number.trim();
+    if number.is_empty() {
+        return None;
+    }
+    const ORDER: [CourseKind; 8] = [
+        CourseKind::Public,
+        CourseKind::Sport,
+        CourseKind::Minor,
+        CourseKind::Micro,
+        CourseKind::Retake,
+        CourseKind::UnProgram,
+        CourseKind::Program,
+        CourseKind::Recommend,
+    ];
+    ORDER.into_iter().find(|kind| {
+        cached_catalog(*kind)
+            .iter()
+            .any(|course| course.number == number)
+    })
 }
 
 pub fn now_secs() -> i64 {

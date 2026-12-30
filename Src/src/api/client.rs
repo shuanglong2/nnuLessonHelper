@@ -781,7 +781,7 @@ impl School {
             return Ok(());
         }
         if add && crate::api::already_held(&msg) {
-            return Ok(());
+            return Err(msg);
         }
         if !add && crate::api::already_dropped(&msg) {
             return Ok(());
@@ -1498,7 +1498,10 @@ impl School {
         let msg = school_msg(spec.value, "");
         if code != "1" {
             if spec.add && crate::api::already_held(&msg) {
-                return Ok(spec.ok.to_string());
+                if self.confirm_operate(student, token, spec.teaching_class_id, true, spec.quick) {
+                    return Ok(spec.ok.to_string());
+                }
+                return Err("已选同课其他教学班, 请先退旧班".to_string());
             }
             if !spec.add && crate::api::already_dropped(&msg) {
                 return Ok(spec.ok.to_string());
@@ -1550,7 +1553,10 @@ impl School {
                 Ok(StatusPoll::Done) => return Ok(ok.to_string()),
                 Ok(StatusPoll::Failed(msg)) => {
                     if add && crate::api::already_held(&msg) {
-                        return Ok(ok.to_string());
+                        if self.confirm_operate(student, token, teaching_class_id, true, quick) {
+                            return Ok(ok.to_string());
+                        }
+                        return Err("已选同课其他教学班, 请先退旧班".to_string());
                     }
                     if !add && crate::api::already_dropped(&msg) {
                         return Ok(ok.to_string());
@@ -2096,7 +2102,8 @@ pub fn session_expired(message: &str) -> bool {
         "重新登录",
         "会话失效",
         "身份不一致",
-        "302",
+        "http 302",
+        "status 302",
     ]
     .iter()
     .any(|item| message.contains(item))
@@ -2114,7 +2121,12 @@ fn probe_batch() -> Result<(BatchView, String), String> {
             .timeout(Duration::from_millis(1500))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .unwrap_or_else(|_| {
+                Client::builder()
+                    .timeout(Duration::from_millis(1500))
+                    .build()
+                    .unwrap_or_else(|_| Client::new())
+            })
     });
     let url = format!(
         "{BASE}/sys/xsxkapp/elective/batch.do?timestamp={}",

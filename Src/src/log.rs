@@ -12,13 +12,13 @@ pub fn init() {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(true)
+        .append(true)
         .open(&path)
         .ok();
     if let Ok(mut slot) = LOG.lock() {
         *slot = file;
     }
-    write("Daemon 启动, 已清空并重新写入日志");
+    write("Daemon 启动");
 }
 
 pub fn write(message: &str) {

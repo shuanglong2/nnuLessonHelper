@@ -11,6 +11,7 @@ use crate::sync;
 use crate::watch;
 
 static LIVE: Mutex<Option<(School, Session)>> = Mutex::new(None);
+static LOGIN: Mutex<()> = Mutex::new(());
 
 pub fn handle(request: DaemonRequest) -> DaemonResponse {
     match request {
@@ -156,11 +157,13 @@ pub fn clear_live() {
 }
 
 pub fn relogin() -> Result<(School, Session), String> {
-    clear_live();
-    let (school, session) = auth::resume()?;
-    store_live(school.clone(), session.clone())?;
-    persist_live_cookies();
-    Ok((school, session))
+    with_login(|| {
+        clear_live();
+        let (school, session) = auth::resume()?;
+        store_live(school.clone(), session.clone())?;
+        persist_live_cookies();
+        Ok((school, session))
+    })
 }
 
 pub fn persist_live_cookies() {
@@ -198,8 +201,13 @@ fn with_live(
 }
 
 fn resume_live() -> Result<Snapshot, String> {
-    let (school, session) = auth::resume()?;
-    store_live(school, session)?;
+    with_login(|| {
+        if live_pair().is_none() {
+            let (school, session) = auth::resume()?;
+            store_live(school, session)?;
+        }
+        Ok(())
+    })?;
     if let Some((school, session)) = live_pair() {
         sync::sync_if_due(&school, &session);
     }
@@ -212,17 +220,22 @@ fn login_live(
     remember_password: bool,
     auto_login: bool,
 ) -> Result<Snapshot, String> {
-    let school = auth::connect()?;
-    let session = auth::login(&school, username.trim(), password)?;
-    auth::store::persist_login(
-        username.trim(),
-        password,
-        remember_password,
-        auto_login,
-        &school,
-        &session,
-    )?;
-    store_live(school, session)?;
+    with_login(|| {
+        let school = auth::connect()?;
+        let session = auth::login(&school, username.trim(), password)?;
+        store_live(school.clone(), session.clone())?;
+        if let Err(err) = auth::store::persist_login(
+            username.trim(),
+            password,
+            remember_password,
+            auto_login,
+            &school,
+            &session,
+        ) {
+            crate::log::write(&format!("登录已成功, 但保存登录信息失败: {err}"));
+        }
+        Ok(())
+    })?;
     if let Some((school, session)) = live_pair() {
         sync::sync_if_due(&school, &session);
     }
@@ -242,9 +255,21 @@ fn ensure_live() -> Result<(School, Session), String> {
     if let Some(pair) = live_pair() {
         return Ok(pair);
     }
-    let (school, session) = auth::resume()?;
-    store_live(school.clone(), session.clone())?;
-    Ok((school, session))
+    with_login(|| {
+        if let Some(pair) = live_pair() {
+            return Ok(pair);
+        }
+        let (school, session) = auth::resume()?;
+        store_live(school.clone(), session.clone())?;
+        Ok((school, session))
+    })
+}
+
+fn with_login<T>(op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = LOGIN
+        .lock()
+        .map_err(|_| "Daemon 登录锁失败".to_string())?;
+    op()
 }
 
 fn store_live(school: School, session: Session) -> Result<(), String> {

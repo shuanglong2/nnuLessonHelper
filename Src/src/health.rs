@@ -72,12 +72,26 @@ pub fn start() {
     }
     thread::spawn(|| {
         let mut was_online = online();
+        let mut fail_streak = 0u8;
         while !STOP.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(500));
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
-            let next = probe();
+            let mut next = probe();
+            if next.online {
+                fail_streak = 0;
+            } else {
+                fail_streak = fail_streak.saturating_add(1);
+                if fail_streak < 3 && was_online {
+                    next.online = true;
+                    if let Ok(guard) = HEALTH.lock() {
+                        next.latency_ms = guard.latency_ms;
+                        next.batch_name = guard.batch_name.clone();
+                        next.type_name = guard.type_name.clone();
+                    }
+                }
+            }
             let online = next.online;
             if online != was_online {
                 if online {

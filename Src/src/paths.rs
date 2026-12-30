@@ -184,7 +184,7 @@ fn read_ipc_token() -> Option<String> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ipc"));
         if is_ipc && valid_uuid(stem) {
             if found.is_some() {
-                return found;
+                return None;
             }
             found = Some(stem.to_string());
         }
@@ -222,12 +222,18 @@ pub fn prepare_runtime() -> Result<PathBuf, String> {
     stop_legacy_temp_daemon();
     let dest = daemon_exe();
     let had_daemon = dest.is_file();
-    if had_daemon && daemon_version_matches(&dest) {
-        if daemon_bytes_differ(&dest) {
-            stop_daemon_for_replace()?;
-            let _ = clear_ipc_files();
+    if had_daemon {
+        match daemon_version_matches(&dest) {
+            Ok(true) => {
+                if daemon_bytes_differ(&dest) {
+                    stop_daemon_for_replace()?;
+                    let _ = clear_ipc_files();
+                }
+                return prepare_daemon();
+            }
+            Ok(false) => {}
+            Err(err) => return Err(err),
         }
-        return prepare_daemon();
     }
     stop_daemon_for_replace()?;
     wipe_data_dir()?;
@@ -266,13 +272,24 @@ pub fn prepare_daemon() -> Result<PathBuf, String> {
         return Ok(dest);
     }
     fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
-    match fs::write(&dest, bytes) {
-        Ok(()) => Ok(dest),
-        Err(err) if dest.is_file() && exe_running(&dest) && daemon_version_matches(&dest) => {
-            let _ = err;
+    let tmp = dest.with_extension("exe.tmp");
+    fs::write(&tmp, bytes).map_err(|err| format!("释放 Daemon 失败: {err}"))?;
+    let bak = dest.with_extension("exe.bak");
+    if dest.exists() {
+        let _ = fs::remove_file(&bak);
+        fs::rename(&dest, &bak).map_err(|err| format!("替换 Daemon 失败: {err}"))?;
+    }
+    match fs::rename(&tmp, &dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak);
             Ok(dest)
         }
-        Err(err) => Err(format!("释放 Daemon 失败: {err}")),
+        Err(err) => {
+            if bak.exists() {
+                let _ = fs::rename(&bak, &dest);
+            }
+            Err(format!("替换 Daemon 失败: {err}"))
+        }
     }
 }
 
@@ -283,16 +300,23 @@ fn daemon_bytes_differ(path: &Path) -> bool {
     fs::read(path).ok().as_deref() != Some(bytes)
 }
 
-fn daemon_version_matches(path: &Path) -> bool {
-    fs::read(path)
-        .ok()
-        .is_some_and(|bytes| contains_bytes(&bytes, VERSION_STAMP.as_bytes()))
+fn daemon_version_matches(path: &Path) -> Result<bool, String> {
+    let bytes = fs::read(path).map_err(|err| format!("读取 Daemon 失败: {err}"))?;
+    Ok(contains_version_stamp(&bytes, VERSION_STAMP.as_bytes()))
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+fn contains_version_stamp(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
-        .any(|window| window == needle)
+        .enumerate()
+        .any(|(index, window)| {
+            if window != needle {
+                return false;
+            }
+            haystack
+                .get(index + needle.len())
+                .is_none_or(|next| !next.is_ascii_digit())
+        })
 }
 
 fn wipe_data_dir() -> Result<(), String> {
@@ -482,7 +506,7 @@ mod windows_proc {
         unsafe {
             let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
             if handle.is_null() {
-                return true;
+                return false;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);

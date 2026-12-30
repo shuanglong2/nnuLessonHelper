@@ -111,6 +111,6 @@ fn client() -> &'static Client {
             .timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .expect("OCR HTTP client")
+            .unwrap_or_else(|_| Client::new())
     })
 }

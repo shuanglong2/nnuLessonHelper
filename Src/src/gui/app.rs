@@ -95,6 +95,10 @@ pub(crate) struct AppView {
     pub(crate) mission_refreshing: bool,
     login_open: bool,
     login_dismissed: bool,
+    live_session: bool,
+    cascade_failed: bool,
+    timetable_gen: u64,
+    timetable_loading: bool,
     boot_progress: f32,
     boot_stage: u8,
     pending_size: Option<Size<Pixels>>,
@@ -109,9 +113,12 @@ pub(crate) struct AppView {
     pub(crate) selected: Vec<VolunteerItem>,
     test_choices: Vec<TeachingClass>,
     pub(crate) timetable: Vec<TimetableSlot>,
+    unarranged: Vec<TimetableSlot>,
+    timetable_week: u32,
+    selected_slot: Option<usize>,
     confirm: Option<ConfirmAction>,
     latency_ms: Option<u128>,
-    server_health: Health,
+    pub(crate) server_health: Health,
     health_refreshing: bool,
     pub(crate) mission: super::mission::MissionUi,
 }
@@ -135,6 +142,7 @@ enum BootEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nav {
+    Timetable,
     Manual(CourseKind),
     Rush,
     Watch,
@@ -207,7 +215,9 @@ impl AppView {
                     .await;
                 this.update(cx, |this, cx| {
                     this.mission_refreshing = false;
-                    this.mission.jobs = snapshot.0;
+                    if let Ok(jobs) = snapshot.0 {
+                        this.mission.jobs = jobs;
+                    }
                     this.mission.daemon_running = snapshot.1;
                     cx.notify();
                 })
@@ -222,29 +232,29 @@ impl AppView {
                     .await;
                 let ready = this
                     .update(cx, |this, _| {
-                        (!this.health_refreshing, this.session.is_none())
+                        if this.health_refreshing {
+                            None
+                        } else {
+                            this.health_refreshing = true;
+                            Some(!this.live_session)
+                        }
                     })
-                    .ok();
-                let Some((refreshing_ok, need_snapshot)) = ready else {
+                    .ok()
+                    .flatten();
+                let Some(need_snapshot) = ready else {
                     continue;
                 };
-                if !refreshing_ok {
-                    continue;
-                }
-                this.update(cx, |this, _| {
-                    this.health_refreshing = true;
-                })
-                .ok();
                 let snapshot = cx
                     .background_spawn(async move {
                         let health = link::health().ok();
+                        let daemon = rush::daemon_running();
                         let live = health.as_ref().is_some_and(|item| item.logged_in);
                         let snap = if live && need_snapshot {
                             link::snapshot().ok()
                         } else {
                             None
                         };
-                        (health, snap)
+                        (health, snap, daemon)
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -252,13 +262,14 @@ impl AppView {
                     if let Some(health) = snapshot.0 {
                         this.latency_ms = health.latency_ms.map(|value| value as u128);
                         this.server_health = health;
-                    } else if !rush::daemon_running() {
+                    } else if !snapshot.2 {
                         this.server_health.online = false;
                         this.server_health.logged_in = false;
                         this.server_health.message = "Daemon 未运行".to_string();
                         this.latency_ms = None;
                     }
                     if let Some(snap) = snapshot.1 {
+                        this.live_session = true;
                         this.session = Some(Session {
                             token: String::new(),
                             student: snap.student.clone(),
@@ -268,9 +279,11 @@ impl AppView {
                     }
                     if this.server_health.logged_in {
                         this.login_dismissed = false;
-                    } else if this.page == Page::Shell && !this.login_open && !this.login_dismissed
-                    {
-                        this.open_login_window(cx);
+                    } else {
+                        this.live_session = false;
+                        if this.page == Page::Shell && !this.login_open && !this.login_dismissed {
+                            this.open_login_window(cx);
+                        }
                     }
                     cx.notify();
                 })
@@ -302,12 +315,16 @@ impl AppView {
             mission_refreshing: false,
             login_open: false,
             login_dismissed: false,
+            live_session: false,
+            cascade_failed: false,
+            timetable_gen: 0,
+            timetable_loading: false,
             boot_progress: 0.0,
             boot_stage: 0,
             pending_size: None,
             session: None,
             page: Page::Boot,
-            nav: Nav::Manual(CourseKind::Recommend),
+            nav: Nav::Timetable,
             kind: CourseKind::Recommend,
             query: CourseQuery {
                 kind: CourseKind::Recommend,
@@ -325,6 +342,9 @@ impl AppView {
             selected: Vec::new(),
             test_choices: Vec::new(),
             timetable: Vec::new(),
+            unarranged: Vec::new(),
+            timetable_week: 0,
+            selected_slot: None,
             confirm: None,
             latency_ms: None,
             server_health: Health::unknown(),
@@ -455,6 +475,7 @@ impl AppView {
             self.latency_ms = Some(latency);
         }
         store::put_selected(&self.selected);
+        self.live_session = true;
         self.enter_shell(cx);
     }
 
@@ -470,7 +491,7 @@ impl AppView {
         }
         self.page = Page::Shell;
         self.pending_size = Some(size(px(1480.), px(900.)));
-        self.open_nav(Nav::Manual(CourseKind::Recommend), cx);
+        self.open_nav(Nav::Timetable, cx);
     }
 
     pub(crate) fn finish_login(
@@ -481,6 +502,7 @@ impl AppView {
     ) {
         self.login_open = false;
         self.login_dismissed = false;
+        self.live_session = true;
         self.server_health.logged_in = true;
         self.accept_snapshot(snapshot, latency, cx);
         self.refresh_queue_async(cx);
@@ -516,9 +538,13 @@ impl AppView {
         self.nav = nav;
         self.confirm = None;
         match nav {
+            Nav::Timetable => {
+                self.load_timetable(cx);
+            }
             Nav::Manual(kind) => {
                 if self.kind != kind {
                     self.reset_manual_filters();
+                    self.cascade_failed = false;
                 }
                 self.kind = kind;
                 self.query.kind = kind;
@@ -655,23 +681,26 @@ impl AppView {
                 .await;
             this.update(cx, |this, cx| {
                 this.loading_more = false;
-                if let Ok(page) = result {
-                    this.course_page.page = page.page;
-                    this.course_page.total = page.total;
-                    this.course_page.courses.extend(page.courses);
-                    this.status = format!(
-                        "{}  已显示 {} / {}",
-                        this.kind.label(),
-                        this.course_page.courses.len(),
-                        this.course_page.total
-                    )
-                    .into();
-                    if !this.pending_reload
-                        && this.course_page.courses.len() < 8
-                        && ((this.course_page.page + 1) * 10) < this.course_page.total
-                    {
-                        this.load_more_courses(cx);
+                match result {
+                    Ok(page) => {
+                        this.course_page.page = page.page;
+                        this.course_page.total = page.total;
+                        this.course_page.courses.extend(page.courses);
+                        this.status = format!(
+                            "{}  已显示 {} / {}",
+                            this.kind.label(),
+                            this.course_page.courses.len(),
+                            this.course_page.total
+                        )
+                        .into();
+                        if !this.pending_reload
+                            && this.course_page.courses.len() < 8
+                            && ((this.course_page.page + 1) * 10) < this.course_page.total
+                        {
+                            this.load_more_courses(cx);
+                        }
                     }
+                    Err(err) => this.status = err.into(),
                 }
                 if this.pending_reload {
                     this.reload_courses(cx);
@@ -696,25 +725,59 @@ impl AppView {
         if !cached.is_empty() {
             self.timetable = cached;
         }
-        self.busy = true;
+        let unarranged = store::cached_unarranged();
+        if !unarranged.is_empty() {
+            self.unarranged = unarranged;
+        }
+        if self.timetable_loading {
+            cx.notify();
+            return;
+        }
+        self.timetable_loading = true;
+        self.timetable_gen = self.timetable_gen.wrapping_add(1);
+        let gen = self.timetable_gen;
+        self.selected_slot = None;
+        if self.nav == Nav::Timetable {
+            self.status = "正在加载课表...".into();
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let mut slots = link::timetable()?;
+                    let unarranged = link::unarranged().unwrap_or_default();
                     let selected = link::selected().unwrap_or_default();
                     fill_slot_details(&mut slots, &selected);
                     store::put_timetable(&slots);
-                    Ok::<_, String>((slots, selected))
+                    store::put_unarranged(&unarranged);
+                    Ok::<_, String>((slots, unarranged, selected))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.busy = false;
-                if let Ok((slots, selected)) = result {
-                    this.timetable = slots;
-                    this.selected = selected;
+                if this.timetable_gen != gen {
+                    return;
                 }
-                cx.notify();
+                this.timetable_loading = false;
+                match result {
+                    Ok((slots, unarranged, selected)) => {
+                        this.timetable = slots;
+                        this.unarranged = unarranged;
+                        this.selected = selected;
+                        if this.nav == Nav::Timetable {
+                            this.status = format!("课表  {} 门次", this.timetable.len()).into();
+                        }
+                    }
+                    Err(err) => {
+                        if this.nav == Nav::Timetable {
+                            this.status = err.into();
+                        }
+                    }
+                }
+                if this.pending_reload && matches!(this.nav, Nav::Manual(_)) {
+                    this.reload_courses(cx);
+                } else {
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -744,7 +807,9 @@ impl AppView {
         let Some(action) = self.confirm.clone() else {
             return;
         };
-        if self.session.is_none() {
+        if self.session.is_none() || !self.server_health.logged_in {
+            self.status = "请先登录".into();
+            cx.notify();
             return;
         }
         let kind = self.kind;
@@ -790,6 +855,7 @@ impl AppView {
                 }
                 cx.notify();
                 this.reload_courses(cx);
+                this.load_timetable(cx);
             })
             .ok();
         })
@@ -892,6 +958,14 @@ impl AppView {
         Sidebar::new("nav").w(px(248.)).collapsible(false).child(
             SidebarGroup::new("导航").child(
                 SidebarMenu::new()
+                    .child(self.leaf_item(
+                        "timetable",
+                        "课表",
+                        IconName::Calendar,
+                        self.nav == Nav::Timetable,
+                        Nav::Timetable,
+                        entity.clone(),
+                    ))
                     .child(
                         SidebarMenuItem::new("课程")
                             .id("course")
@@ -967,6 +1041,7 @@ impl AppView {
 
     fn main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.nav {
+            Nav::Timetable => self.timetable_page(cx).into_any_element(),
             Nav::Manual(_) => self.course_board(cx, true).into_any_element(),
             Nav::Rush => self.queue_page(store::JobKind::Rush, cx).into_any_element(),
             Nav::Watch => self
@@ -974,6 +1049,161 @@ impl AppView {
                 .into_any_element(),
             Nav::Settings => self.settings_page(cx).into_any_element(),
         }
+    }
+
+    fn timetable_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_section = self
+            .timetable
+            .iter()
+            .map(|slot| slot.end_section)
+            .max()
+            .unwrap_or(12)
+            .max(12);
+        let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+        let mut weeks = div().flex().flex_wrap().gap_2().child(self.time_chip(
+            "table-week-all",
+            "全部周",
+            self.timetable_week == 0,
+            cx,
+            |this, cx| {
+                this.timetable_week = 0;
+                this.selected_slot = None;
+                cx.notify();
+            },
+        ));
+        for week in 1..=18 {
+            weeks = weeks.child(self.time_chip(
+                SharedString::from(format!("table-week-{week}")),
+                format!("{week}周"),
+                self.timetable_week == week,
+                cx,
+                move |this, cx| {
+                    this.timetable_week = week;
+                    this.selected_slot = None;
+                    cx.notify();
+                },
+            ));
+        }
+        let mut grid = div().flex().gap_2().child(
+            div()
+                .w(px(56.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().h(px(28.)).child("节次"))
+                .children((1..=max_section).map(|section| {
+                    div()
+                        .h(px(54.))
+                        .text_color(rgb(HINT))
+                        .child(format!("{section}"))
+                })),
+        );
+        for (day_index, day) in days.iter().enumerate() {
+            let day_no = (day_index + 1) as u32;
+            let mut col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().h(px(28.)).text_color(rgb(TEXT)).child(*day));
+            let mut section = 1;
+            while section <= max_section {
+                if let Some((slot_index, slot)) = self.slot_at(day_no, section) {
+                    let span =
+                        (slot.end_section.max(slot.begin_section) - slot.begin_section + 1).max(1);
+                    let color = slot_color(slot_index);
+                    col = col.child(
+                        div()
+                            .id(SharedString::from(format!("slot-{slot_index}")))
+                            .h(px(54. * span as f32 + 4. * (span.saturating_sub(1)) as f32))
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(LINE))
+                            .border_l_2()
+                            .border_color(rgb(color))
+                            .cursor_pointer()
+                            .overflow_hidden()
+                            .child(div().text_color(rgb(TEXT)).child(slot.course_name.clone()))
+                            .child(div().text_color(rgb(HINT)).child(empty_dash(&slot.place)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_slot = Some(slot_index);
+                                cx.notify();
+                            })),
+                    );
+                    section += span;
+                } else {
+                    col = col.child(div().h(px(54.)).rounded_md().bg(rgb(0x21222c)));
+                    section += 1;
+                }
+            }
+            grid = grid.child(col);
+        }
+        let mut page = div()
+            .id("timetable-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p_5()
+            .gap_3()
+            .overflow_y_scroll()
+            .child(
+                div().text_color(rgb(HINT)).child(
+                    self.session
+                        .as_ref()
+                        .map(|session| session.student.term_label.clone())
+                        .unwrap_or_else(|| "课表".to_string()),
+                ),
+            )
+            .child(weeks)
+            .child(grid);
+        if let Some(index) = self.selected_slot
+            && let Some(slot) = self.timetable.get(index)
+        {
+            page = page.child(slot_detail(slot));
+        }
+        if !self.unarranged.is_empty() {
+            page = page.child(div().text_color(rgb(HINT)).child("未安排时间课程"));
+            for slot in &self.unarranged {
+                page = page.child(slot_detail(slot));
+            }
+        } else if self.timetable.is_empty() && !self.timetable_loading {
+            page = page.child(empty_card("暂无课表数据"));
+        }
+        page.child(div().text_color(rgb(HINT)).child(self.status.clone()))
+    }
+
+    fn slot_at(&self, day: u32, section: u32) -> Option<(usize, &TimetableSlot)> {
+        self.timetable.iter().enumerate().find(|(_, slot)| {
+            slot.day == day
+                && slot.begin_section == section
+                && slot_has_week(slot, self.timetable_week)
+        })
+    }
+
+    fn time_chip(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let id = id.into();
+        let label = label.into();
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(if active { PURPLE } else { LINE }))
+            .text_color(rgb(if active { BG } else { TEXT }))
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                change(this, cx);
+            }))
     }
 
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1141,7 +1371,7 @@ impl AppView {
             CourseKind::Micro => !self.micro_cascade.grades.is_empty(),
             _ => !self.unprogram_cascade.grades.is_empty(),
         };
-        if ready || self.cascade_loading {
+        if ready || self.cascade_loading || self.cascade_failed {
             return;
         }
         self.cascade_loading = true;
@@ -1160,7 +1390,10 @@ impl AppView {
                         }
                         this.filters_dirty = true;
                     }
-                    Err(err) => this.status = err.into(),
+                    Err(err) => {
+                        this.cascade_failed = true;
+                        this.status = err.into();
+                    }
                 }
                 cx.notify();
             })
@@ -1595,6 +1828,11 @@ impl AppView {
         has_test: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.server_health.logged_in {
+            self.status = "请先登录".into();
+            cx.notify();
+            return;
+        }
         if !has_test || self.phase() != SelectPhase::Direct {
             self.test_choices.clear();
             self.confirm = Some(ConfirmAction::Add {
@@ -1761,7 +1999,19 @@ impl Render for AppView {
                         .child(div().text_color(rgb(TEXT)).child(name))
                         .child(div().text_color(rgb(HINT)).child(clock_label()))
                         .child(div().text_color(rgb(server_color)).child(server))
-                        .child(div().text_color(rgb(CYAN)).child(latency)),
+                        .child(div().text_color(rgb(CYAN)).child(latency))
+                        .when(!self.server_health.logged_in, |this| {
+                            this.child(
+                                Button::new("title-login")
+                                    .primary()
+                                    .small()
+                                    .label("登录")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.login_dismissed = false;
+                                        this.open_login_window(cx);
+                                    })),
+                            )
+                        }),
                 ),
             )
             .child(body)
@@ -1865,6 +2115,75 @@ fn take_bracket(input: &str) -> Option<(&str, &str)> {
     let input = input.strip_prefix('[')?;
     let end = input.find(']')?;
     Some((&input[..end], &input[end + 1..]))
+}
+
+fn slot_has_week(slot: &TimetableSlot, week: u32) -> bool {
+    if week == 0 {
+        return true;
+    }
+    let index = week.saturating_sub(1) as usize;
+    if slot.week.trim().is_empty() {
+        return true;
+    }
+    slot.week
+        .chars()
+        .nth(index)
+        .map(|flag| flag == '1')
+        .unwrap_or(false)
+}
+
+fn slot_color(index: usize) -> u32 {
+    const COLORS: [u32; 5] = [PURPLE, CYAN, GREEN, ORANGE, 0xff79c6];
+    COLORS[index % COLORS.len()]
+}
+
+fn slot_detail(slot: &TimetableSlot) -> impl IntoElement {
+    GroupBox::new().fill().child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(rgb(TEXT))
+                    .child(format!("[{}] {}", slot.course_number, slot.course_name)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(!slot.course_index.is_empty(), |this| {
+                        this.child(Tag::secondary().child(format!("课序号 {}", slot.course_index)))
+                    })
+                    .when(!slot.week_name.is_empty(), |this| {
+                        this.child(Tag::info().child(slot.week_name.clone()))
+                    })
+                    .when(slot.begin_section > 0, |this| {
+                        this.child(
+                            Tag::warning()
+                                .outline()
+                                .child(format!("{}-{}节", slot.begin_section, slot.end_section)),
+                        )
+                    }),
+            )
+            .child(div().text_color(rgb(TEXT)).child(format!(
+                "{}  {}",
+                empty_dash(&slot.teacher),
+                empty_dash(&slot.place)
+            )))
+            .when(!slot.start_time.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_color(rgb(HINT))
+                        .child(format!("{} - {}", slot.start_time, slot.end_time)),
+                )
+            })
+            .child(div().text_color(rgb(HINT)).child(format!(
+                "教学班编号 {}",
+                empty_dash(&slot.teaching_class_id)
+            ))),
+    )
 }
 
 fn fill_slot_details(slots: &mut [TimetableSlot], selected: &[VolunteerItem]) {

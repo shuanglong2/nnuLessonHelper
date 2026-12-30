@@ -33,6 +33,30 @@ impl LoginView {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
         let fresh =
             saved.username.is_empty() && saved.password.is_empty() && saved.token.is_empty();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let logged_in = this
+                    .update(cx, |this, cx| {
+                        this.host
+                            .upgrade()
+                            .is_some_and(|host| host.read(cx).server_health.logged_in)
+                    })
+                    .ok()
+                    .unwrap_or(true);
+                if logged_in {
+                    this.update(cx, |this, cx| {
+                        this.close_after = true;
+                        cx.notify();
+                    })
+                    .ok();
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             host,
             username,

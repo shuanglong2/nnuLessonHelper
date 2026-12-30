@@ -42,7 +42,9 @@ impl AppView {
                 .await;
             this.update(cx, |this, cx| {
                 this.mission_refreshing = false;
-                this.mission.jobs = snapshot.0;
+                if let Ok(jobs) = snapshot.0 {
+                    this.mission.jobs = jobs;
+                }
                 this.mission.daemon_running = snapshot.1;
                 cx.notify();
             })
@@ -111,6 +113,7 @@ impl AppView {
                 job,
                 expanded,
                 self.mission.daemon_running,
+                self.server_health.logged_in,
                 cx,
             ));
         }
@@ -134,7 +137,9 @@ impl AppView {
                             .flex_col()
                             .gap_2()
                             .child(div().text_color(rgb(HINT)).child(
-                                if self.mission.daemon_running {
+                                if !self.server_health.logged_in {
+                                    "请先登录. 登录前抢课和监视保持冻结"
+                                } else if self.mission.daemon_running {
                                     "后台正在运行. 新任务入队后是暂停, 在卡片上启动才会执行"
                                 } else {
                                     "后台未运行. 任务可在这里管理, Daemon 请到高级启动"
@@ -152,6 +157,7 @@ impl AppView {
                                         )))
                                         .primary()
                                         .label("快速")
+                                        .disabled(!self.server_health.logged_in)
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.open_quick_window(kind, cx)
@@ -160,11 +166,14 @@ impl AppView {
                                     )
                                     .when(kind == JobKind::Watch, |this| {
                                         this.child(
-                                            Button::new("queue-blind").label("盲抢").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.open_blind_window(cx)
-                                                }),
-                                            ),
+                                            Button::new("queue-blind")
+                                                .label("盲抢")
+                                                .disabled(!self.server_health.logged_in)
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_blind_window(cx)
+                                                    }),
+                                                ),
                                         )
                                     })
                                     .child(
@@ -173,6 +182,7 @@ impl AppView {
                                             kind.label()
                                         )))
                                         .label("求解")
+                                        .disabled(!self.server_health.logged_in)
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.open_solve_window(kind, cx)
@@ -195,6 +205,7 @@ impl AppView {
         job: Job,
         expanded: bool,
         daemon_running: bool,
+        logged_in: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = job.id.clone();
@@ -375,7 +386,7 @@ impl AppView {
                         Button::new(SharedString::from(format!("start-{id}")))
                             .primary()
                             .label("启动")
-                            .disabled(!job.status.can_start())
+                            .disabled(!job.status.can_start() || !logged_in)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = start_id.clone();
                                 this.status = "正在启动任务".into();

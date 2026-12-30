@@ -844,10 +844,13 @@ impl SolveView {
             } else {
                 item.course_number.clone()
             };
+            let kind = crate::store::kind_for_course(&course_number);
             let mut node = CourseNode {
                 teaching_class_id: id,
                 label: format!("[{}] {}", course_number, item.course_name),
                 group: course_number.clone(),
+                kind: kind.unwrap_or(CourseKind::Recommend),
+                kind_resolved: kind.is_some_and(CourseKind::can_add),
                 rank: 900,
                 selected: true,
                 target: false,
