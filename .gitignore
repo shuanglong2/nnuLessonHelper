@@ -9,6 +9,7 @@
 !/Docs/**
 !/Server/
 !/Server/**
+/Server/__pycache__/
 !/.cursor/
 !/.cursor/**
 /.cursor/__pycache__/

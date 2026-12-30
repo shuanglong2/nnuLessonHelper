@@ -560,12 +560,7 @@ mod winui {
             wparam: usize,
             lparam: isize,
         ) -> isize;
-        fn GetMessageW(
-            msg: *mut Msg,
-            hwnd: *mut core::ffi::c_void,
-            min: u32,
-            max: u32,
-        ) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: *mut core::ffi::c_void, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostQuitMessage(code: i32);
