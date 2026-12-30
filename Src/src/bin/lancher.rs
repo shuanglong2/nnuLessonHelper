@@ -463,7 +463,7 @@ mod winui {
     static HWND_TEXT: AtomicIsize = AtomicIsize::new(0);
     static FAILED: AtomicBool = AtomicBool::new(false);
 
-    fn hwnd(slot: &AtomicIsize) -> *mut core::ffi::c_void {
+    fn slot_hwnd(slot: &AtomicIsize) -> *mut core::ffi::c_void {
         slot.load(Ordering::SeqCst) as *mut core::ffi::c_void
     }
 
@@ -765,9 +765,9 @@ mod winui {
             WM_APP_PROGRESS => {
                 let text = unsafe { Box::from_raw(lparam as *mut String) };
                 unsafe {
-                    SendMessageW(hwnd(&HWND_BAR), PBM_SETPOS, wparam, 0);
+                    SendMessageW(slot_hwnd(&HWND_BAR), PBM_SETPOS, wparam, 0);
                     let wide = wide(&text);
-                    SetWindowTextW(hwnd(&HWND_TEXT), wide.as_ptr());
+                    SetWindowTextW(slot_hwnd(&HWND_TEXT), wide.as_ptr());
                 }
                 0
             }
@@ -782,7 +782,7 @@ mod winui {
                 unsafe {
                     FAILED.store(true, Ordering::SeqCst);
                     let wide = wide(&err);
-                    SetWindowTextW(hwnd(&HWND_TEXT), wide.as_ptr());
+                    SetWindowTextW(slot_hwnd(&HWND_TEXT), wide.as_ptr());
                 }
                 message_box(&err);
                 0
