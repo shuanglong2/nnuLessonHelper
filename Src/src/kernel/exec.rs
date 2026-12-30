@@ -778,7 +778,12 @@ fn add_conflict_allowed(
     if !same_course_drop {
         return Ok(false);
     }
-    Ok(!has_other_conflict(&class, selected, &drop_ids, &add_number))
+    Ok(!has_other_conflict(
+        &class,
+        selected,
+        &drop_ids,
+        &add_number,
+    ))
 }
 
 fn has_other_conflict(
