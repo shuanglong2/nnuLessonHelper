@@ -799,9 +799,11 @@ fn has_other_conflict(
     let items = conflict_desc_items(&class.conflict_desc);
     if !items.is_empty() {
         return items.iter().any(|(name, index)| {
-            !allowed
+            let drop_hit = allowed
                 .iter()
-                .any(|item| conflict_item_matches(item, name, index))
+                .any(|item| conflict_item_matches(item, name, index));
+            let self_hit = conflict_class_matches(class, name, index);
+            !drop_hit && !self_hit
         });
     }
     selected.iter().any(|item| {
@@ -816,15 +818,41 @@ fn has_other_conflict(
 }
 
 fn conflict_item_matches(item: &VolunteerItem, name: &str, index: &str) -> bool {
-    let name_ok = item.course_name.trim() == name.trim()
-        || item.course_number.trim() == name.trim()
-        || (!item.course_name.trim().is_empty() && name.contains(item.course_name.trim()));
+    conflict_fields_match(
+        &item.course_name,
+        &item.course_number,
+        &item.course_index,
+        name,
+        index,
+    )
+}
+
+fn conflict_class_matches(class: &TeachingClass, name: &str, index: &str) -> bool {
+    conflict_fields_match(
+        &class.course_name,
+        &class.course_number,
+        &class.course_index,
+        name,
+        index,
+    )
+}
+
+fn conflict_fields_match(
+    course_name: &str,
+    course_number: &str,
+    course_index: &str,
+    name: &str,
+    index: &str,
+) -> bool {
+    let name_ok = course_name.trim() == name.trim()
+        || course_number.trim() == name.trim()
+        || (!course_name.trim().is_empty() && name.contains(course_name.trim()));
     if !name_ok {
         return false;
     }
     index.trim().is_empty()
-        || item.course_index.trim().is_empty()
-        || item.course_index.trim() == index.trim()
+        || course_index.trim().is_empty()
+        || course_index.trim() == index.trim()
 }
 
 fn conflict_desc_items(desc: &str) -> Vec<(String, String)> {
@@ -835,12 +863,20 @@ fn conflict_desc_items(desc: &str) -> Vec<(String, String)> {
         let Some((name, after_name)) = take_bracket(rest) else {
             break;
         };
-        if let Some((index, after_index)) = take_bracket(after_name) {
-            items.push((name.to_string(), index.to_string()));
-            rest = after_index;
-        } else {
-            items.push((name.to_string(), String::new()));
+        let Some((index, after_index)) = take_bracket(after_name.trim_start()) else {
             rest = after_name;
+            continue;
+        };
+        items.push((name.to_string(), index.to_string()));
+        let after_index = after_index.trim_start();
+        let after_label = after_index
+            .strip_prefix("上课时间")
+            .unwrap_or(after_index)
+            .trim_start();
+        if let Some((_, after_time)) = take_bracket(after_label) {
+            rest = after_time;
+        } else {
+            rest = after_index;
         }
     }
     items
