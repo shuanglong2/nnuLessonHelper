@@ -850,9 +850,7 @@ fn conflict_fields_match(
     if !name_ok {
         return false;
     }
-    index.trim().is_empty()
-        || course_index.trim().is_empty()
-        || course_index.trim() == index.trim()
+    index.trim().is_empty() || course_index.trim().is_empty() || course_index.trim() == index.trim()
 }
 
 fn conflict_desc_items(desc: &str) -> Vec<(String, String)> {
