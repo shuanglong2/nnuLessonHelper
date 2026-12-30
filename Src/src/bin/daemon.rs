@@ -15,6 +15,9 @@ static STOP: AtomicBool = AtomicBool::new(false);
 fn main() {
     nnu_lesson_helper::paths::keep_version();
     nnu_lesson_helper::paths::init_daemon_args();
+    if !nnu_lesson_helper::paths::claim_daemon_instance() {
+        return;
+    }
     if nnu_lesson_helper::paths::ipc_token().is_none() {
         log::init();
         log::write("Daemon 缺少 IPC 令牌");

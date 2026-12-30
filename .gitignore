@@ -7,6 +7,8 @@
 !/Src/**
 !/Docs/
 !/Docs/**
+!/Server/
+!/Server/**
 !/.cursor/
 !/.cursor/**
 /.cursor/__pycache__/

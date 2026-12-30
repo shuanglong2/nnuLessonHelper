@@ -533,7 +533,7 @@ pub fn start_daemon_with(mut report: impl FnMut(f32, &str)) -> Result<(), String
         return Err("Helper 正在退出".to_string());
     }
     report(18.0, "正在检查 Daemon");
-    report(22.0, "正在核对 Daemon 版本");
+    report(22.0, "正在核对 Daemon 文件");
     let exe = paths::prepare_runtime()?;
     if paths::load_ipc_token().is_some() && daemon_running() {
         report(62.0, "Daemon 已就绪");

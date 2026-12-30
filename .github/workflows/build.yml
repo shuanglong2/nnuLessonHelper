@@ -71,31 +71,25 @@ jobs:
         working-directory: Src
         run: cargo fmt --all -- --check
 
-      - name: daemon
-        working-directory: Src
-        env:
-          CARGO_TERM_COLOR: always
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin Daemon
-
       - name: clippy
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-          NNU_EMBED_DAEMON: ${{ github.workspace }}\Src\target\x86_64-pc-windows-msvc\release\Daemon.exe
         run: cargo clippy --release --locked --target x86_64-pc-windows-msvc --all-targets -- --no-deps
 
       - name: release
         working-directory: Src
         env:
           CARGO_TERM_COLOR: always
-          NNU_EMBED_DAEMON: ${{ github.workspace }}\Src\target\x86_64-pc-windows-msvc\release\Daemon.exe
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin Helper
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin Lancher --bin Helper --bin Daemon
 
       - name: stage
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\Lancher.exe dist\Lancher.exe
           Copy-Item Src\target\x86_64-pc-windows-msvc\release\Helper.exe dist\Helper.exe
+          Copy-Item Src\target\x86_64-pc-windows-msvc\release\Daemon.exe dist\Daemon.exe
           Get-ChildItem dist | Format-List Name, Length, LastWriteTime
 
       - uses: actions/upload-artifact@v7

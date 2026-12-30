@@ -10,9 +10,9 @@ pub const VERSION: &str = "2";
 pub const VERSION_STAMP: &str = concat!("nnuLessonHelper.version=", "2");
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
-static EMBEDDED_DAEMON: OnceLock<&'static [u8]> = OnceLock::new();
 static IPC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 static HELPER_MUTEX: OnceLock<isize> = OnceLock::new();
+static DAEMON_MUTEX: OnceLock<isize> = OnceLock::new();
 
 pub fn keep_version() {
     debug_assert!(VERSION_STAMP.ends_with(VERSION));
@@ -22,10 +22,6 @@ pub fn keep_version() {
 
 pub fn set_data_dir(dir: PathBuf) {
     let _ = DATA_DIR.set(dir);
-}
-
-pub fn set_embedded_daemon(bytes: &'static [u8]) {
-    let _ = EMBEDDED_DAEMON.set(bytes);
 }
 
 pub fn init_daemon_args() {
@@ -61,12 +57,29 @@ pub fn claim_helper_instance() -> bool {
     }
     #[cfg(windows)]
     {
-        if !windows_proc::claim_helper_mutex() {
+        if !windows_proc::claim_mutex(
+            "Local\\FrostDragonMeow.nnuLessonHelper.Helper",
+            &HELPER_MUTEX,
+        ) {
             notify_helper_running();
             return false;
         }
     }
     true
+}
+
+pub fn claim_daemon_instance() -> bool {
+    #[cfg(windows)]
+    {
+        windows_proc::claim_mutex(
+            "Local\\FrostDragonMeow.nnuLessonHelper.Daemon",
+            &DAEMON_MUTEX,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 fn notify_helper_running() {
@@ -221,142 +234,10 @@ pub fn prepare_runtime() -> Result<PathBuf, String> {
     fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
     stop_legacy_temp_daemon();
     let dest = daemon_exe();
-    let had_daemon = dest.is_file();
-    if had_daemon {
-        match daemon_version_matches(&dest) {
-            Ok(true) => {
-                if daemon_bytes_differ(&dest) {
-                    stop_daemon_for_replace()?;
-                    let _ = clear_ipc_files();
-                }
-                return prepare_daemon();
-            }
-            Ok(false) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    stop_daemon_for_replace()?;
-    wipe_data_dir()?;
-    fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
-    let extracted = prepare_daemon()?;
-    if !had_daemon {
-        migrate_from_helper_dir();
-    }
-    Ok(extracted)
-}
-
-fn stop_daemon_for_replace() -> Result<(), String> {
-    let dest = daemon_exe();
-    if !exe_running(&dest) {
-        return Ok(());
-    }
-    terminate_exe(&dest);
-    if wait_exe_gone(&dest, Duration::from_secs(8)) {
-        thread::sleep(Duration::from_millis(200));
-        Ok(())
+    if dest.is_file() {
+        Ok(dest)
     } else {
-        Err("无法终止正在运行的 Daemon, 不能删除旧文件".to_string())
-    }
-}
-
-pub fn prepare_daemon() -> Result<PathBuf, String> {
-    let bytes = EMBEDDED_DAEMON
-        .get()
-        .copied()
-        .ok_or_else(|| "Helper 没有嵌入 Daemon".to_string())?;
-    if bytes.is_empty() {
-        return Err("Helper 没有嵌入 Daemon".to_string());
-    }
-    let dest = daemon_exe();
-    if dest.is_file() && fs::read(&dest).ok().as_deref() == Some(bytes) {
-        return Ok(dest);
-    }
-    fs::create_dir_all(exe_dir()).map_err(|err| format!("创建数据目录失败: {err}"))?;
-    let tmp = dest.with_extension("exe.tmp");
-    fs::write(&tmp, bytes).map_err(|err| format!("释放 Daemon 失败: {err}"))?;
-    let bak = dest.with_extension("exe.bak");
-    if dest.exists() {
-        let _ = fs::remove_file(&bak);
-        fs::rename(&dest, &bak).map_err(|err| format!("替换 Daemon 失败: {err}"))?;
-    }
-    match fs::rename(&tmp, &dest) {
-        Ok(()) => {
-            let _ = fs::remove_file(&bak);
-            Ok(dest)
-        }
-        Err(err) => {
-            if bak.exists() {
-                let _ = fs::rename(&bak, &dest);
-            }
-            Err(format!("替换 Daemon 失败: {err}"))
-        }
-    }
-}
-
-fn daemon_bytes_differ(path: &Path) -> bool {
-    let Some(bytes) = EMBEDDED_DAEMON.get().copied() else {
-        return false;
-    };
-    fs::read(path).ok().as_deref() != Some(bytes)
-}
-
-fn daemon_version_matches(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|err| format!("读取 Daemon 失败: {err}"))?;
-    Ok(contains_version_stamp(&bytes, VERSION_STAMP.as_bytes()))
-}
-
-fn contains_version_stamp(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .enumerate()
-        .any(|(index, window)| {
-            if window != needle {
-                return false;
-            }
-            haystack
-                .get(index + needle.len())
-                .is_none_or(|next| !next.is_ascii_digit())
-        })
-}
-
-fn wipe_data_dir() -> Result<(), String> {
-    let dir = exe_dir();
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let entries = fs::read_dir(&dir).map_err(|err| format!("读取数据目录失败: {err}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("读取数据目录失败: {err}"))?;
-        let path = entry.path();
-        let result = if path.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        if result.is_err() {
-            thread::sleep(Duration::from_millis(200));
-            let retry = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            retry.map_err(|err| format!("清理 {} 失败: {err}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn migrate_from_helper_dir() {
-    let src_dir = helper_dir();
-    if src_dir == exe_dir() {
-        return;
-    }
-    for name in ["Cache.db", "auth.json", "daemon.log"] {
-        let dest = exe_dir().join(name);
-        let src = src_dir.join(name);
-        if !dest.exists() && src.is_file() {
-            let _ = fs::copy(&src, &dest);
-        }
+        Err("缺少 Daemon.exe, 请先运行 Lancher.exe".to_string())
     }
 }
 
@@ -498,11 +379,8 @@ mod windows_proc {
         fn UuidCreate(uuid: *mut Guid) -> i32;
     }
 
-    pub fn claim_helper_mutex() -> bool {
-        let name: Vec<u16> = "Local\\FrostDragonMeow.nnuLessonHelper"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    pub fn claim_mutex(name: &str, slot: &super::OnceLock<isize>) -> bool {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
             if handle.is_null() {
@@ -512,7 +390,7 @@ mod windows_proc {
                 CloseHandle(handle);
                 return false;
             }
-            let _ = super::HELPER_MUTEX.set(handle as isize);
+            let _ = slot.set(handle as isize);
             true
         }
     }

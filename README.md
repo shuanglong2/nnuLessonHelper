@@ -1,6 +1,6 @@
 # nnuLessonHelper
 
-NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划, Daemon 负责登录、查询和执行, OCR 负责验证码识别.
+NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Lancher 负责启动和更新, Helper 负责界面和规划, Daemon 负责登录、查询和执行, OCR 负责验证码识别.
 
 ## 目录
 
@@ -12,10 +12,13 @@ NNU 选课助手. 使用 Rust 与 gpui-kit 编写. Helper 负责界面和规划,
 
 ## 程序
 
-- `Helper.exe`: 图形界面, 内含 Daemon
+- `Lancher.exe`: 分发给用户的启动器, 检查更新后拉起 Helper
+- `Helper.exe`: 图形界面, 由 Lancher 放到数据目录后启动
+- `Daemon.exe`: 后台守护实例, 由 Helper 拉起
 - 远程 OCR: 独立验证码识别服务, Daemon 用 HTTP 调用
+- 更新服务: 与 OCR 同机, 端口 `17892`, 向 Lancher 提供 Helper 与 Daemon 的文件和 SHA-256
 
-一台电脑只运行一个 Helper. 再次打开时如果 Helper 已在运行, 新进程直接退出. 运行 `Helper.exe` 后, Helper 把 Daemon 释放到 `%APPDATA%\FrostDragonMeow\nnuLessonHelper`, 再通过 named pipe 拉起并连接. `Daemon.exe`、`Cache.db`、`auth.json` 和 `daemon.log` 都放在这个目录. 启动时先看 Daemon 的硬编码版本, 对不上就先终止正在运行的 Daemon, 再清空该目录并重新释放. Helper 拉起 Daemon 时生成 `{UUID}.ipc`, UUID 作为 IPC 令牌. 若目录里已有 `.ipc`, Helper 直接用该令牌连接仍在运行的 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时不停止 Daemon.
+`Lancher.exe`、`Helper.exe`、`Daemon.exe` 都只允许一个同名实例. 再次打开时如果同名进程已在运行, 新进程直接退出. 运行 `Lancher.exe` 后, 它检查 `%APPDATA%\FrostDragonMeow\nnuLessonHelper` 里的 `Helper.exe` 和 `Daemon.exe`. 缺少文件就从更新服务下载; 已有文件则对照服务端 HASH. Helper 不符就终止 Helper 后覆盖; Daemon 不符就终止 Daemon 后覆盖, 并删除该目录里的 `.ipc` 和 `Cache.db`, 不清空整个数据目录. 检查期间显示小窗口和进度条, 完成后启动数据目录里的 `Helper.exe` 并退出 Lancher. Helper 再通过 named pipe 拉起同目录的 Daemon. `Cache.db`、`auth.json` 和 `daemon.log` 也放在这个目录. Helper 拉起 Daemon 时生成 `{UUID}.ipc`, UUID 作为 IPC 令牌. 若目录里已有 `.ipc`, Helper 直接用该令牌连接仍在运行的 Daemon. Daemon 向远程 OCR 发送图片并取回验证码. Helper 不直接连接 OCR. 关闭 Helper 时不停止 Daemon.
 
 Helper 与 Daemon 用 4 字节小端长度加 UTF-8 JSON 通信. OCR 请求头带内置 token. Daemon 每 30 秒 ping 一次远程 OCR, 不发送识别请求.
 
@@ -56,12 +59,12 @@ Src/src/
   rush/      抢课列队和 Daemon 调度
   watch/     监视空闲后交给 Kernel, 盲抢扫描博雅小类
   gui/       左树右页界面, 启动默认课表, 抢课和监视进入列队, 快速、盲抢和求解用独立窗口
-  bin/       Helper 与 Daemon 入口
+  bin/       Lancher, Helper 与 Daemon 入口
 ```
 
 ## 编译
 
-本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 先编译 `Daemon.exe`, 再把它嵌入 `Helper.exe`. 下载后只覆盖 `Publish` 里的 `Helper.exe`. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
+本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 更新服务在本仓库 `Server`, 与 OCR 同机, 用非 root 账户监听 `17892`. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 分别编译 `Lancher.exe`、`Helper.exe` 和 `Daemon.exe`. 下载后覆盖 `Publish`, 并把 `Helper.exe` 与 `Daemon.exe` 放到更新服务目录. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
 ## OCR HTTP
 
@@ -69,3 +72,12 @@ Src/src/
 - `POST /recognize`, JSON 为 `{"image":"<base64>","charset":"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}`
 
 每个请求都要带内置请求头. 默认识别数字和大写字母.
+
+## 更新 HTTP
+
+- `GET /ping`
+- `GET /hashes`, 返回 Helper.exe 与 Daemon.exe 的 SHA-256
+- `GET /Helper.exe`
+- `GET /Daemon.exe`
+
+每个请求都要带内置请求头.

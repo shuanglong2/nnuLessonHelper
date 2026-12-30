@@ -12,6 +12,10 @@ name = "nnu_lesson_helper"
 path = "src/lib.rs"
 
 [[bin]]
+name = "Lancher"
+path = "src/bin/lancher.rs"
+
+[[bin]]
 name = "Helper"
 path = "src/bin/gui.rs"
 
