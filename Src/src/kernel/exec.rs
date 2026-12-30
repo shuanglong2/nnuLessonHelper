@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::model::{ExecReport, Plan, PlanStep, Role, StepOp};
-use crate::api::{self, School, Session};
+use crate::api::{self, CourseKind, CourseQuery, School, Session, TeachingClass, VolunteerItem};
 use crate::phase::{self, SelectPhase};
 
 const TRANSIENT_LIMIT: Duration = Duration::from_secs(90);
@@ -441,7 +441,11 @@ pub fn check_ready(
         return Err("选课尚未开放".to_string());
     }
     let held = snapshot_retry(school, session, Pace::Watch)?;
-    if SelectPhase::of(&session.student) == SelectPhase::Direct && require_capacity {
+    let drop_and_add = plan.steps.iter().any(|step| step.op == StepOp::Delete)
+        && plan.steps.iter().any(|step| step.op == StepOp::Add);
+    if SelectPhase::of(&session.student) == SelectPhase::Direct
+        && (require_capacity || drop_and_add)
+    {
         for id in grab_ids(plan) {
             if held.iter().any(|item| item == &id) {
                 continue;
@@ -451,51 +455,25 @@ pub fn check_ready(
             }
         }
     }
-    if require_conflict {
-        for id in &plan.target {
-            if held.iter().any(|item| item == id) {
+    if require_conflict || drop_and_add {
+        let selected = phase::selected(school, &session.student, &session.token)?;
+        let ids: Vec<String> = if drop_and_add {
+            plan.steps
+                .iter()
+                .filter(|step| step.op == StepOp::Add)
+                .map(|step| step.teaching_class_id.clone())
+                .collect()
+        } else {
+            plan.target.clone()
+        };
+        for id in ids {
+            if held.iter().any(|item| item == &id) {
                 continue;
             }
-            if let Err(err) = school.can_choose(&session.student, &session.token, id) {
-                if err.contains("冲突") && !conflict_unresolved(plan, &held, id) {
-                    continue;
-                }
-                return Err(err);
-            }
+            ensure_add_conflict(school, session, plan, &selected, &id)?;
         }
     }
     Ok(())
-}
-
-fn conflict_unresolved(plan: &Plan, held: &[String], target: &str) -> bool {
-    let drops: Vec<&str> = plan
-        .steps
-        .iter()
-        .filter(|step| step.op == StepOp::Delete)
-        .map(|step| step.teaching_class_id.as_str())
-        .collect();
-    let mut saw_blocker = false;
-    for node in &plan.topology.nodes {
-        if node.teaching_class_id == target {
-            continue;
-        }
-        if !held.iter().any(|id| id == &node.teaching_class_id) {
-            continue;
-        }
-        if !conflicts(plan, target, &node.teaching_class_id) {
-            continue;
-        }
-        saw_blocker = true;
-        if !drops.iter().any(|id| *id == node.teaching_class_id) {
-            return true;
-        }
-    }
-    if !saw_blocker {
-        return !drops
-            .iter()
-            .any(|id| held.iter().any(|held_id| held_id == id));
-    }
-    false
 }
 
 enum Failover {
@@ -519,16 +497,8 @@ fn run_step(
                 log.push(format!("{} 已在课表, 跳过检查", step.teaching_class_id));
                 return Ok(());
             }
-            if !pace.rush() && SelectPhase::of(&session.student) == SelectPhase::Direct {
-                wait_free(school, session, &step.teaching_class_id, pace)?;
-            }
-            if !pace.rush()
-                && let Err(err) =
-                    school.can_choose(&session.student, &session.token, &step.teaching_class_id)
-                && err.contains("冲突")
-                && !(pace.watch() && !conflict_unresolved(plan, held, &step.teaching_class_id))
-            {
-                return Err(err);
+            if !pace.rush() {
+                ensure_add_ready(school, session, plan, held, &step.teaching_class_id, pace)?;
             }
             log.push(step.note.clone());
             Ok(())
@@ -539,7 +509,7 @@ fn run_step(
                 return Ok(());
             }
             if !pace.rush() {
-                recheck_before_delete(school, session, plan, &step.teaching_class_id, pace)?;
+                recheck_before_delete(school, session, plan, held, pace)?;
             }
             kernel_drop(school, session, &step.teaching_class_id, pace)?;
             refresh_held(
@@ -718,51 +688,259 @@ fn recheck_before_delete(
     school: &School,
     session: &Session,
     plan: &Plan,
-    dropping: &str,
+    held: &[String],
     pace: Pace,
 ) -> Result<(), String> {
-    if SelectPhase::of(&session.student) != SelectPhase::Direct {
+    let adds: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.op == StepOp::Add)
+        .map(|step| step.teaching_class_id.clone())
+        .collect();
+    if adds.is_empty() {
         return Ok(());
     }
-    let group = plan
+    for id in adds {
+        if held.iter().any(|item| item == &id) {
+            continue;
+        }
+        ensure_add_ready(school, session, plan, held, &id, pace).map_err(|err| {
+            if err.contains("不能退课") {
+                err
+            } else {
+                format!("{id} 尚不可选, 不能退课: {err}")
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_add_ready(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    held: &[String],
+    teaching_class_id: &str,
+    pace: Pace,
+) -> Result<(), String> {
+    if held.iter().any(|id| id == teaching_class_id) {
+        return Ok(());
+    }
+    if SelectPhase::of(&session.student) == SelectPhase::Direct {
+        wait_free(school, session, teaching_class_id, pace)?;
+    }
+    let selected = phase::selected(school, &session.student, &session.token)?;
+    ensure_add_conflict(school, session, plan, &selected, teaching_class_id)?;
+    match school.can_choose(&session.student, &session.token, teaching_class_id) {
+        Ok(()) => Ok(()),
+        Err(err) if api::session_expired(&err) => Err(err),
+        Err(err)
+            if err.contains("冲突")
+                && add_conflict_allowed(school, session, plan, &selected, teaching_class_id)? =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn ensure_add_conflict(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    selected: &[VolunteerItem],
+    teaching_class_id: &str,
+) -> Result<(), String> {
+    if add_conflict_allowed(school, session, plan, selected, teaching_class_id)? {
+        Ok(())
+    } else {
+        Err(format!("{teaching_class_id} 当前冲突"))
+    }
+}
+
+fn add_conflict_allowed(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    selected: &[VolunteerItem],
+    teaching_class_id: &str,
+) -> Result<bool, String> {
+    let class = lookup_class(school, session, plan, selected, teaching_class_id)?;
+    if !class.conflict {
+        return Ok(true);
+    }
+    let add_number = class_course_number(plan, selected, &class, teaching_class_id);
+    let drop_ids = planned_drop_ids(plan);
+    let same_course_drop = drop_ids.iter().any(|drop_id| {
+        let drop_number = held_course_number(plan, selected, drop_id);
+        !add_number.is_empty() && add_number == drop_number
+    });
+    if !same_course_drop {
+        return Ok(false);
+    }
+    Ok(!has_other_conflict(&class, selected, &drop_ids, &add_number))
+}
+
+fn has_other_conflict(
+    class: &TeachingClass,
+    selected: &[VolunteerItem],
+    drop_ids: &[String],
+    add_number: &str,
+) -> bool {
+    let allowed: Vec<&VolunteerItem> = selected
+        .iter()
+        .filter(|item| drop_ids.iter().any(|id| id == &item.teaching_class_id))
+        .collect();
+    let items = conflict_desc_items(&class.conflict_desc);
+    if !items.is_empty() {
+        return items.iter().any(|(name, index)| {
+            !allowed
+                .iter()
+                .any(|item| conflict_item_matches(item, name, index))
+        });
+    }
+    selected.iter().any(|item| {
+        if drop_ids.iter().any(|id| id == &item.teaching_class_id) {
+            return false;
+        }
+        if !add_number.is_empty() && item.course_number == add_number {
+            return true;
+        }
+        places_overlap(&class.place, &item.place)
+    })
+}
+
+fn conflict_item_matches(item: &VolunteerItem, name: &str, index: &str) -> bool {
+    let name_ok = item.course_name.trim() == name.trim()
+        || item.course_number.trim() == name.trim()
+        || (!item.course_name.trim().is_empty() && name.contains(item.course_name.trim()));
+    if !name_ok {
+        return false;
+    }
+    index.trim().is_empty()
+        || item.course_index.trim().is_empty()
+        || item.course_index.trim() == index.trim()
+}
+
+fn conflict_desc_items(desc: &str) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let mut rest = desc;
+    while let Some(start) = rest.find('[') {
+        rest = &rest[start..];
+        let Some((name, after_name)) = take_bracket(rest) else {
+            break;
+        };
+        if let Some((index, after_index)) = take_bracket(after_name) {
+            items.push((name.to_string(), index.to_string()));
+            rest = after_index;
+        } else {
+            items.push((name.to_string(), String::new()));
+            rest = after_name;
+        }
+    }
+    items
+}
+
+fn take_bracket(input: &str) -> Option<(&str, &str)> {
+    let input = input.strip_prefix('[')?;
+    let end = input.find(']')?;
+    Some((&input[..end], &input[end + 1..]))
+}
+
+fn places_overlap(left: &str, right: &str) -> bool {
+    let left = crate::kernel::parse_meetings(left);
+    let right = crate::kernel::parse_meetings(right);
+    left.iter().any(|(day, begin, end)| {
+        right.iter().any(|(other_day, other_begin, other_end)| {
+            day == other_day && begin <= other_end && other_begin <= end
+        })
+    })
+}
+
+fn planned_drop_ids(plan: &Plan) -> Vec<String> {
+    plan.steps
+        .iter()
+        .filter(|step| step.op == StepOp::Delete)
+        .map(|step| step.teaching_class_id.clone())
+        .collect()
+}
+
+fn class_course_number(
+    plan: &Plan,
+    selected: &[VolunteerItem],
+    class: &TeachingClass,
+    teaching_class_id: &str,
+) -> String {
+    if !class.course_number.trim().is_empty() {
+        return class.course_number.trim().to_string();
+    }
+    held_course_number(plan, selected, teaching_class_id)
+}
+
+fn held_course_number(plan: &Plan, selected: &[VolunteerItem], teaching_class_id: &str) -> String {
+    if let Some(item) = selected
+        .iter()
+        .find(|item| item.teaching_class_id == teaching_class_id)
+        && !item.course_number.trim().is_empty()
+    {
+        return item.course_number.trim().to_string();
+    }
+    plan.topology
+        .nodes
+        .iter()
+        .find(|node| node.teaching_class_id == teaching_class_id)
+        .map(|node| {
+            if node.course_number.trim().is_empty() {
+                node.group.trim().to_string()
+            } else {
+                node.course_number.trim().to_string()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn lookup_class(
+    school: &School,
+    session: &Session,
+    plan: &Plan,
+    selected: &[VolunteerItem],
+    teaching_class_id: &str,
+) -> Result<TeachingClass, String> {
+    let kind = plan
         .topology
         .nodes
         .iter()
-        .find(|node| node.teaching_class_id == dropping)
-        .map(|node| node.group.clone())
-        .unwrap_or_else(|| dropping.to_string());
-    let grabs: Vec<String> = plan
-        .target
-        .iter()
-        .filter(|id| {
-            if role_of(plan, id) != Role::Grab {
-                return false;
-            }
-            let same_group = plan
-                .topology
-                .nodes
-                .iter()
-                .any(|node| node.teaching_class_id == **id && node.group == group);
-            same_group || conflicts(plan, dropping, id)
+        .find(|node| node.teaching_class_id == teaching_class_id)
+        .map(|node| node.kind)
+        .filter(|kind| kind.can_add())
+        .or_else(|| {
+            let number = held_course_number(plan, selected, teaching_class_id);
+            crate::store::kind_for_course(&number).filter(|kind| kind.can_add())
         })
-        .cloned()
-        .collect();
-    if grabs.is_empty() {
-        return Ok(());
-    }
-    let mut last_err = None;
-    for id in grabs {
-        match class_free_retry(school, session, &id, pace) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(err) if api::session_expired(&err) => return Err(err),
-            Err(err) => last_err = Some(err),
+        .ok_or_else(|| format!("{teaching_class_id} 缺少课程类型, 无法查询冲突"))?;
+    let number = held_course_number(plan, selected, teaching_class_id);
+    for keyword in [number.as_str(), teaching_class_id] {
+        if keyword.trim().is_empty() {
+            continue;
+        }
+        let query = CourseQuery {
+            kind,
+            keyword: keyword.to_string(),
+            conflict: "2".to_string(),
+            capacity: "2".to_string(),
+            ..CourseQuery::default()
+        };
+        let page = school.all_courses(&session.student, &session.token, &query)?;
+        if let Some(class) = page
+            .courses
+            .iter()
+            .flat_map(|course| course.classes.iter())
+            .find(|class| class.id == teaching_class_id)
+        {
+            return Ok(class.clone());
         }
     }
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-    Err(format!("{dropping} 退课前待抢班已无空位"))
+    Err(format!("没有查到教学班 {teaching_class_id} 的冲突信息"))
 }
 
 fn wait_free(
@@ -1424,13 +1602,6 @@ fn role_of(plan: &Plan, id: &str) -> Role {
         Some(_) if node.rank <= 0 && node.target => Role::Grab,
         Some(_) => Role::Fallback,
     }
-}
-
-fn conflicts(plan: &Plan, left: &str, right: &str) -> bool {
-    plan.topology
-        .conflicts
-        .iter()
-        .any(|(a, b)| (a == left && b == right) || (a == right && b == left))
 }
 
 fn local_ms() -> i64 {
