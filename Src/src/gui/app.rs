@@ -735,7 +735,7 @@ impl AppView {
         }
         self.timetable_loading = true;
         self.timetable_gen = self.timetable_gen.wrapping_add(1);
-        let gen = self.timetable_gen;
+        let load_gen = self.timetable_gen;
         self.selected_slot = None;
         if self.nav == Nav::Timetable {
             self.status = "正在加载课表...".into();
@@ -754,7 +754,7 @@ impl AppView {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.timetable_gen != gen {
+                if this.timetable_gen != load_gen {
                     return;
                 }
                 this.timetable_loading = false;
