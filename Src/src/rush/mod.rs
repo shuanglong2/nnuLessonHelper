@@ -660,7 +660,7 @@ fn mark_rush_prepare(open_ms: i64, now_ms: i64) {
 
 fn freeze_jobs(message: &str) {
     for mut job in store::list_jobs() {
-        if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) && job.message != message
+        if matches!(job.status, JobStatus::Queued | JobStatus::Waiting) && job.message != message {
             job.status = JobStatus::Waiting;
             job.message = message.to_string();
             store::put_job(&job);
