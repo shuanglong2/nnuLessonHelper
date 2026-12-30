@@ -94,7 +94,8 @@ pub(crate) struct AppView {
     loading_more: bool,
     pub(crate) mission_refreshing: bool,
     login_open: bool,
-    login_dismissed: bool,
+    login_required: bool,
+    resume_pending: bool,
     live_session: bool,
     cascade_failed: bool,
     timetable_gen: u64,
@@ -137,6 +138,7 @@ enum BootEvent {
     Progress(f32, String),
     LoggedIn(Box<LoggedInBoot>),
     NeedLogin(String),
+    Offline(String),
     Failed(String),
 }
 
@@ -276,14 +278,15 @@ impl AppView {
                         });
                         this.selected = snap.selected;
                         store::put_student(&snap.student);
+                        if this.page == Page::Boot && !this.busy {
+                            this.enter_shell(cx);
+                        }
                     }
                     if this.server_health.logged_in {
-                        this.login_dismissed = false;
+                        this.resume_pending = false;
                     } else {
                         this.live_session = false;
-                        if this.page == Page::Shell && !this.login_open && !this.login_dismissed {
-                            this.open_login_window(cx);
-                        }
+                        this.sync_login_gate(cx);
                     }
                     cx.notify();
                 })
@@ -314,7 +317,8 @@ impl AppView {
             loading_more: false,
             mission_refreshing: false,
             login_open: false,
-            login_dismissed: false,
+            login_required: false,
+            resume_pending: false,
             live_session: false,
             cascade_failed: false,
             timetable_gen: 0,
@@ -380,14 +384,27 @@ impl AppView {
                 let _ = tx.send(BootEvent::Failed(err));
                 return;
             }
-            let _ = tx.send(BootEvent::Progress(72.0, "正在读取缓存".to_string()));
-            match link::resume() {
-                Ok(snapshot) if link::health().ok().is_some_and(|health| health.logged_in) => {
-                    let _ = tx.send(BootEvent::Progress(100.0, "已进入".to_string()));
-                    let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
-                }
-                _ => {
-                    let _ = tx.send(BootEvent::NeedLogin("已进入, 请登录后同步课程".to_string()));
+            let _ = tx.send(BootEvent::Progress(72.0, "正在检查登录凭据".to_string()));
+            if !paths::auth_path().is_file() {
+                let _ = tx.send(BootEvent::NeedLogin("请先登录".to_string()));
+                return;
+            }
+            let _ = tx.send(BootEvent::Progress(82.0, "正在检查选课服务器".to_string()));
+            match link::health() {
+                Ok(health) if health.online => match link::resume() {
+                    Ok(snapshot) if link::health().ok().is_some_and(|item| item.logged_in) => {
+                        let _ = tx.send(BootEvent::Progress(100.0, "已进入".to_string()));
+                        let _ = tx.send(BootEvent::LoggedIn(Box::new(LoggedInBoot { snapshot })));
+                    }
+                    _ => {
+                        let _ =
+                            tx.send(BootEvent::NeedLogin("凭据复用失败, 请重新登录".to_string()));
+                    }
+                },
+                Ok(_) | Err(_) => {
+                    let _ = tx.send(BootEvent::Offline(
+                        "选课服务器不可用, 已进入离线模式".to_string(),
+                    ));
                 }
             }
         });
@@ -427,9 +444,18 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.status = err.into();
-                                this.login_dismissed = false;
+                                this.require_login(cx);
+                                cx.notify();
+                            })
+                            .ok();
+                            done = true;
+                        }
+                        BootEvent::Offline(err) => {
+                            this.update(cx, |this, cx| {
+                                this.busy = false;
+                                this.boot_progress = 100.0;
+                                this.status = err.into();
                                 this.enter_shell(cx);
-                                this.open_login_window(cx);
                                 this.refresh_queue_async(cx);
                                 cx.notify();
                             })
@@ -441,8 +467,6 @@ impl AppView {
                                 this.busy = false;
                                 this.boot_progress = 100.0;
                                 this.status = err.into();
-                                this.enter_shell(cx);
-                                this.refresh_queue_async(cx);
                                 cx.notify();
                             })
                             .ok();
@@ -501,7 +525,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.login_open = false;
-        self.login_dismissed = false;
+        self.login_required = false;
+        self.resume_pending = false;
         self.live_session = true;
         self.server_health.logged_in = true;
         self.accept_snapshot(snapshot, latency, cx);
@@ -511,9 +536,59 @@ impl AppView {
 
     pub(crate) fn login_window_closed(&mut self) {
         self.login_open = false;
-        if !self.server_health.logged_in {
-            self.login_dismissed = true;
+    }
+
+    fn auth_file_present() -> bool {
+        paths::auth_path().is_file()
+    }
+
+    fn require_login(&mut self, cx: &mut Context<Self>) {
+        self.login_required = true;
+        if self.page == Page::Shell {
+            self.page = Page::Boot;
+            self.pending_size = Some(size(px(520.), px(360.)));
         }
+        self.open_login_window(cx);
+    }
+
+    fn sync_login_gate(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.login_open || self.resume_pending {
+            return;
+        }
+        if self.login_required || !Self::auth_file_present() {
+            self.require_login(cx);
+            return;
+        }
+        if !self.server_health.online {
+            if self.page == Page::Boot {
+                self.status = "选课服务器不可用, 已进入离线模式".into();
+                self.enter_shell(cx);
+                self.refresh_queue_async(cx);
+            }
+            return;
+        }
+        self.resume_pending = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { link::resume() }).await;
+            this.update(cx, |this, cx| {
+                this.resume_pending = false;
+                match result {
+                    Ok(snapshot)
+                        if this.server_health.logged_in
+                            || link::health().ok().is_some_and(|item| item.logged_in) =>
+                    {
+                        this.finish_login(snapshot, 0, cx);
+                    }
+                    _ => {
+                        this.status = "凭据复用失败, 请重新登录".into();
+                        this.require_login(cx);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_login_window(&mut self, cx: &mut Context<Self>) {
@@ -2032,8 +2107,7 @@ impl Render for AppView {
                                     .small()
                                     .label("登录")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.login_dismissed = false;
-                                        this.open_login_window(cx);
+                                        this.require_login(cx);
                                     })),
                             )
                         }),
