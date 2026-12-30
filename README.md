@@ -64,7 +64,7 @@ Src/src/
 
 ## 编译
 
-本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 更新服务在本仓库 `Server`, 与 OCR 同机, 用非 root 账户监听 `17892`. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 分别编译 `Lancher.exe`、`Helper.exe` 和 `Daemon.exe`. 下载后覆盖 `Publish`, 并把 `Helper.exe` 与 `Daemon.exe` 放到更新服务目录. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
+本地不编译. 远程 OCR 来自独立仓库, 部署在服务器上. 更新服务在本仓库 `Server`, 与 OCR 同机, 用非 root 账户监听 `17892`. 之后推送本仓库 `main`, 由 GitHub Actions 在 `windows-2025` 上用最新 stable Rust 和该镜像自带的最新 MSVC 分别编译 `Lancher.exe`、`Helper.exe` 和 `Daemon.exe`, 再用 UPX `--best --lzma` 压缩后发布. 下载后覆盖 `Publish`, 并把压缩后的 `Helper.exe` 与 `Daemon.exe` 放到更新服务目录. 直接依赖跟 crates.io 当前稳定版, 含 gpui-kit. 依赖和已编译 crate 走 Actions Cache, 工具链或依赖升级前不会整库重编.
 
 ## OCR HTTP
 

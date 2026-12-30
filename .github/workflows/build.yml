@@ -45,7 +45,7 @@ jobs:
         with:
           workspaces: Src
           cache-on-failure: true
-          prefix-key: v2-win-x64-release
+          prefix-key: v3-win-x64-release
           cache-workspace-crates: true
           cache-all-crates: true
 
@@ -82,6 +82,28 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin Lancher --bin Helper --bin Daemon
+
+      - name: upx
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'upx-5.3.1-win64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip' -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04') {
+            throw "UPX zip hash mismatch: $hash"
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $upx = Join-Path $env:RUNNER_TEMP 'upx-5.3.1-win64\upx.exe'
+          $dir = 'Src\target\x86_64-pc-windows-msvc\release'
+          foreach ($name in @('Lancher.exe', 'Helper.exe', 'Daemon.exe')) {
+            $exe = Join-Path $dir $name
+            Write-Host "before $name $((Get-Item $exe).Length)"
+            & $upx --best --lzma $exe
+            if ($LASTEXITCODE -ne 0) {
+              throw "UPX failed: $name"
+            }
+            Write-Host "after $name $((Get-Item $exe).Length)"
+          }
 
       - name: stage
         shell: pwsh
