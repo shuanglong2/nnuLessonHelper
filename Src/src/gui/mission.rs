@@ -169,11 +169,9 @@ impl AppView {
                                             Button::new("queue-blind")
                                                 .label("盲抢")
                                                 .disabled(!self.server_health.logged_in)
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.open_blind_window(cx)
-                                                    }),
-                                                ),
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_blind_window(cx)
+                                                })),
                                         )
                                     })
                                     .child(

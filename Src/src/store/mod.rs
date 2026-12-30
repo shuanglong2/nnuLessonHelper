@@ -532,11 +532,7 @@ pub fn claim_job(id: &str, status: JobStatus, message: &str) -> Option<Job> {
     }
     job.status = status;
     job.message = message.to_string();
-    if put_job(&job) {
-        Some(job)
-    } else {
-        None
-    }
+    if put_job(&job) { Some(job) } else { None }
 }
 
 pub fn kind_for_course(course_number: &str) -> Option<CourseKind> {

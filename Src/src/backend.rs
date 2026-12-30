@@ -266,9 +266,7 @@ fn ensure_live() -> Result<(School, Session), String> {
 }
 
 fn with_login<T>(op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _guard = LOGIN
-        .lock()
-        .map_err(|_| "Daemon 登录锁失败".to_string())?;
+    let _guard = LOGIN.lock().map_err(|_| "Daemon 登录锁失败".to_string())?;
     op()
 }
 
